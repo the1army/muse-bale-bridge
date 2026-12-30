@@ -16,6 +16,7 @@ without any contract change.
 
 | Backend | Needs | Notes |
 |---|---|---|
+| `tinyasr` | `install.sh --stt` (explicit consent) | Local TinyASR en-fa (Persian+English) in `.venv-stt`, models in `models/tinyasr/` (~32 MB, SHA-256 verified at install). Fully offline after install; voice notes are understood and answered in text. TinyASR is GPL-3.0-or-later and is not bundled in this repo |
 | `command` | `BRIDGE_TRANSCRIBE_CMD` set | Any local command (whisper.cpp, vosk, a script). `{file}`/`{lang}` placeholders; stdout = transcript text or `{"text": ...}` JSON |
 | `faster-whisper` | `pip install faster-whisper` | Fully local; first run downloads the model (`BRIDGE_TRANSCRIBE_MODEL`, default `base`; `small` is better for Persian) |
 | `whisper` | `whisper` CLI on PATH (openai-whisper) | Fully local; first run downloads the model |

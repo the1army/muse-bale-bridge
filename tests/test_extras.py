@@ -44,7 +44,7 @@ TMP = Path(tempfile.mkdtemp(prefix="bridge-extras-test-"))
 
 def set_env(**kw):
     for k in list(os.environ):
-        if k.startswith("BRIDGE_TRANSCRIBE") or k in (
+        if k.startswith(("BRIDGE_TRANSCRIBE", "BRIDGE_TINYASR")) or k in (
                 "GROQ_API_KEY", "OPENAI_API_KEY"):
             del os.environ[k]
     os.environ.update({k: v for k, v in kw.items() if v is not None})
@@ -70,6 +70,30 @@ set_env(BRIDGE_TRANSCRIBE_CMD=f"{sys.executable} {fake_json}")
 result = tr.transcribe_file(audio)  # no {file}: path appended
 check("command JSON output + appended path",
       result.text == "hello" and result.language == "en")
+
+# --- transcription: tinyasr backend (local en-fa, fake install) ------------
+stt_home = TMP / "stt-home"
+(stt_home / "models" / "tinyasr").mkdir(parents=True)
+(stt_home / "scripts").mkdir()
+(stt_home / ".venv-stt" / "bin").mkdir(parents=True)
+(stt_home / "models" / "tinyasr" / "en-fa.tzf.gz").write_bytes(b"model")
+(stt_home / "models" / "tinyasr" / "silero_vad.onnx.gz").write_bytes(b"vad")
+(stt_home / "scripts" / "tinyasr-transcribe.py").write_text(
+    "import json,sys; print(json.dumps({'ok':True,"
+    "'text':'سلام، این یک ویس است','language':'fa'},ensure_ascii=False))\n")
+os.symlink(sys.executable, stt_home / ".venv-stt" / "bin" / "python")
+set_env(BRIDGE_TINYASR_HOME=str(stt_home))
+check("tinyasr auto-detected when installed",
+      tr.available_backend()[0] == "tinyasr")
+result = tr.transcribe_file(audio)
+check("tinyasr transcribes Persian voice",
+      result.text == "سلام، این یک ویس است" and result.backend == "tinyasr"
+      and result.language == "fa")
+set_env(BRIDGE_TRANSCRIBE_BACKEND="tinyasr",
+        BRIDGE_TINYASR_HOME=str(TMP / "no-stt-here"))
+check("tinyasr missing is honest unavailable",
+      tr.available_backend()[0] is None
+      and "install.sh --stt" in tr.available_backend()[1])
 
 # --- transcription: honest unavailable, API never auto-selected ------------
 set_env(BRIDGE_TRANSCRIBE_BACKEND="off")

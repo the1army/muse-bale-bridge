@@ -1,7 +1,14 @@
 """Voice auto-transcription: pluggable backends, no new paid key required.
 
-Backends (``BRIDGE_TRANSCRIBE_BACKEND`` = auto|command|whisper|
+Backends (``BRIDGE_TRANSCRIBE_BACKEND`` = auto|tinyasr|command|whisper|
 faster-whisper|api|off, default ``auto``):
+
+- ``tinyasr``: the local TinyASR en-fa model (Persian + English,
+  GPL-3.0-or-later, optional install -- see docs/EXTRAS.md). Runs in
+  ``.venv-stt`` next to the install with local model files under
+  ``models/tinyasr/``; fully offline, audio never leaves the machine.
+  Installed only with explicit consent (installer ``--stt``/``--voice``
+  or its prompt); a voice note never triggers a download.
 
 - ``command``: any local command you already have, via
   ``BRIDGE_TRANSCRIBE_CMD`` (``{file}`` / ``{lang}`` placeholders, or the
@@ -23,8 +30,8 @@ faster-whisper|api|off, default ``auto``):
   Audio is never sent to a third party just because a key happens to be
   in the environment: ``auto`` never picks this backend.
 
-``auto`` order: command (if configured) -> faster-whisper -> whisper CLI
--> unavailable. When nothing is available the request is left untouched
+``auto`` order: command (if configured) -> tinyasr -> faster-whisper ->
+whisper CLI -> unavailable. When nothing is available the request is left untouched
 except for an honest ``transcript_status: "unavailable"`` note; the
 worker still gets the voice file path exactly as before.
 
@@ -89,7 +96,8 @@ MARKER = "[voice transcript]"
 
 UNAVAILABLE_HINT = (
     "no transcription backend available. Enable one (no new paid key "
-    "needed): pip install faster-whisper, or install the whisper CLI, "
+    "needed): re-run install.sh --stt for local TinyASR (fa/en), or "
+    "pip install faster-whisper, or install the whisper CLI, "
     "or set BRIDGE_TRANSCRIBE_CMD to a local command, or -- only if you "
     "already have one -- set BRIDGE_TRANSCRIBE_BACKEND=api with "
     "GROQ_API_KEY/OPENAI_API_KEY in the environment."
@@ -163,6 +171,11 @@ def available_backend() -> tuple[str | None, str]:
         return "command", "BRIDGE_TRANSCRIBE_CMD is set"
     if choice == "command":
         return None, "BRIDGE_TRANSCRIBE_CMD is not set"
+    if choice in ("auto", "tinyasr") and _tinyasr_setup() is not None:
+        return "tinyasr", "TinyASR en-fa model installed (local, offline)"
+    if choice == "tinyasr":
+        return None, ("TinyASR not installed (run install.sh --stt; "
+                      "nothing is downloaded without consent)")
     if choice in ("auto", "faster-whisper") and \
             importlib.util.find_spec("faster_whisper") is not None:
         return "faster-whisper", "faster_whisper module installed (local)"
@@ -182,6 +195,61 @@ def available_backend() -> tuple[str | None, str]:
 
 
 # -- backends ---------------------------------------------------------------
+
+def _tinyasr_home() -> Path:
+    env = _env("BRIDGE_TINYASR_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path(__file__).resolve().parent.parent
+
+
+def _tinyasr_setup() -> tuple[Path, Path, Path, Path] | None:
+    """(python, helper, model, vad) if TinyASR is installed, else None.
+
+    Pure filesystem check: never downloads, never runs anything."""
+    home = _tinyasr_home()
+    model = home / "models" / "tinyasr" / "en-fa.tzf.gz"
+    vad = home / "models" / "tinyasr" / "silero_vad.onnx.gz"
+    helper = home / "scripts" / "tinyasr-transcribe.py"
+    if not (model.is_file() and vad.is_file() and helper.is_file()):
+        return None
+    venv_py = home / ".venv-stt" / "bin" / "python"
+    if venv_py.is_file():
+        return venv_py, helper, model, vad
+    if importlib.util.find_spec("tinyasr") is not None:
+        return Path(sys.executable), helper, model, vad
+    return None
+
+
+def _run_tinyasr(path: Path, language: str | None) -> Transcript:
+    setup = _tinyasr_setup()
+    if setup is None:
+        raise TranscriptionUnavailable(
+            "TinyASR not installed (run install.sh --stt)")
+    python, helper, model, vad = setup
+    argv = [str(python), str(helper), str(path),
+            "--model", str(model), "--vad", str(vad)]
+    if language in ("fa", "en"):
+        argv += ["--language", language]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=_timeout())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TranscriptionError(f"tinyasr failed: {e}") from e
+    try:
+        data = json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise TranscriptionError(
+            f"tinyasr exit {proc.returncode}: "
+            f"{(proc.stderr or '').strip()[:200]}")
+    if proc.returncode != 0 or not data.get("ok"):
+        raise TranscriptionError(
+            f"tinyasr failed: {str(data.get('error'))[:200]}")
+    text = str(data.get("text") or "").strip()
+    if not text:
+        raise TranscriptionError("tinyasr produced no text (silence?)")
+    return Transcript(text, "tinyasr", data.get("language") or language)
+
 
 def _run_command(path: Path, language: str | None) -> Transcript:
     template = _env("BRIDGE_TRANSCRIBE_CMD")
@@ -366,6 +434,7 @@ def _run_api(path: Path, language: str | None, opener=None) -> Transcript:
 
 
 _RUNNERS = {
+    "tinyasr": _run_tinyasr,
     "command": _run_command,
     "faster-whisper": _run_faster_whisper,
     "whisper": _run_whisper_cli,

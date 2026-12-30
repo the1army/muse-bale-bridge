@@ -21,7 +21,11 @@
 #   --skip-tests    skip the offline test suite
 #   --systemd       install + enable a systemd --user service (Linux)
 #   --start         start the daemon now (background, daemon.log)
-#   --voice         enable voice replies (local models; never downloads)
+#   --stt           understand voice notes: install local TinyASR en-fa
+#                   transcription (~32 MB download, SHA-256 verified);
+#                   replies stay text unless --voice is also given
+#   --no-stt        no transcription install (default without consent)
+#   --voice         voice replies on + transcription install (as --stt)
 #   --no-voice      voice replies off; voice messages get text replies
 #   --find-id       discover your numeric id via your own bot's /start
 #   -h, --help      this text
@@ -37,6 +41,7 @@ SKIP_TESTS=0
 USE_SYSTEMD=0
 START=0
 VOICE=""
+STT=""
 FIND_ID=0
 
 usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -52,7 +57,9 @@ while [ $# -gt 0 ]; do
     --skip-tests) SKIP_TESTS=1; shift ;;
     --systemd) USE_SYSTEMD=1; shift ;;
     --start) START=1; shift ;;
-    --voice) VOICE=1; shift ;;
+    --stt) STT=1; shift ;;
+    --no-stt) STT=0; shift ;;
+    --voice) VOICE=1; [ -z "$STT" ] && STT=1; shift ;;
     --no-voice) VOICE=0; shift ;;
     --find-id) FIND_ID=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -144,6 +151,51 @@ if [ -z "$USER_ID" ]; then
   else
     die "no user id: pass --user-id <id>, --find-id, or set BRIDGE_USER_ID"
   fi
+fi
+
+# --- voice understanding (STT): explicit consent before any download -------
+if [ -z "$STT" ]; then
+  if [ -t 0 ]; then
+    printf 'Understand voice notes? Installs local TinyASR en-fa transcription (~32 MB download, replies stay text). [y/N] '
+    read -r STT_ANSWER
+    case "$STT_ANSWER" in y|Y|yes|YES) STT=1 ;; *) STT=0 ;; esac
+  else
+    STT=0
+  fi
+fi
+if [ "$STT" = 1 ]; then
+  say "installing local voice transcription (TinyASR en-fa, offline after install)..."
+  [ -x .venv-stt/bin/python ] || python3 -m venv .venv-stt
+  .venv-stt/bin/pip install -q tinyasr==0.2.0
+  mkdir -p models/tinyasr
+  python3 - <<'PY'
+import hashlib, pathlib, urllib.request
+base = "https://raw.githubusercontent.com/dkaraush/tinyasr/b96f6cd1c8d98f86b74098f58cad70a89b64b7c6/models/"
+files = {
+ "en-fa.tzf.gz": "026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411",
+ "silero_vad.onnx.gz": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+}
+for name, want in files.items():
+    dest = pathlib.Path("models/tinyasr") / name
+    if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == want:
+        print(f"{name}: already present, SHA-256 ok"); continue
+    tmp = dest.with_suffix(".part")
+    with urllib.request.urlopen(base + name, timeout=120) as r, open(tmp, "wb") as f:
+        while chunk := r.read(1024 * 1024):
+            f.write(chunk)
+    got = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    if got != want:
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(f"SHA-256 mismatch for {name}; refusing to use it")
+    tmp.replace(dest)
+    print(f"{name}: downloaded, SHA-256 ok")
+PY
+  .venv-stt/bin/python scripts/tinyasr-transcribe.py --check \
+    --model models/tinyasr/en-fa.tzf.gz \
+    --vad models/tinyasr/silero_vad.onnx.gz /dev/null
+  say "voice notes will be understood locally and answered in text."
+else
+  say "voice transcription OFF (nothing downloaded): re-run with --stt to enable."
 fi
 
 # --- voice replies: explicit choice, never downloads anything ----------------

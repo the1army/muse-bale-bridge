@@ -815,6 +815,16 @@ check("crash recovery flushes persisted batch",
       and not list((dc2.queue.dir / "batches").glob("*.json")))
 check("batch recovery is idempotent", dc2.recover_batches() == 0
       and len(dc2.queue.pending_requests()) == 1)
+# Corrupt batch files are parked in queue/failed/, never silently deleted.
+(dc2.queue.dir / "batches" / "corrupt1.json").write_text("{not json")
+(dc2.queue.dir / "batches" / "corrupt2.json").write_text(
+    '{"rid": 7, "messages": "nope"}')
+check("corrupt batches parked in queue/failed",
+      dc2.recover_batches() == 0
+      and not list((dc2.queue.dir / "batches").glob("*.json"))
+      and (dc2.queue.dir / "failed" / "corrupt1.json").read_text() == "{not json"
+      and (dc2.queue.dir / "failed" / "corrupt2.json").exists()
+      and len(dc2.queue.pending_requests()) == 1)
 
 # --- attachment guard: sensitive names denied even inside outbox --------------
 da = fresh_daemon("d-attach-guard")

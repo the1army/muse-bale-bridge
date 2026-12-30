@@ -18,5 +18,6 @@ sleep-worker/wrangler.toml
 sleep-worker/.wrangler/
 history.jsonl
 thinking.json
+voice_prefs.json
 IMPLEMENTATION-REPORT.fa.md
 muse-bale-bridge-v2.service.local

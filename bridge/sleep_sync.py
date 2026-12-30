@@ -15,7 +15,7 @@ It is read from ``BALE_QUEUE_SECRET`` or from ``secrets.local.json``
 (mode 0600, gitignored) next to config.json, as
 ``{"queue_secret": "..."}``. The same value is entered by the owner
 as a Cloudflare Secret on the worker. The Bale bot token and the
-Gmail app password never reach this module.
+Yahoo app password never reach this module.
 
 CLI (activation / diagnostics, run by hand):
   python3 -m bridge.sleep_sync --health

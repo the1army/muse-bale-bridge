@@ -705,8 +705,21 @@ class Daemon:
                     or not isinstance(data.get("messages"), list) \
                     or not data["messages"] \
                     or not isinstance(data.get("rid"), str):
-                self.log(f"dropping malformed persisted batch {path.name}")
-                path.unlink(missing_ok=True)
+                # Never silently delete: park the corrupt batch in
+                # queue/failed/ so it stays inspectable/recoverable.
+                failed_dir = self.queue.dir / "failed"
+                failed_dir.mkdir(parents=True, exist_ok=True)
+                dest = failed_dir / path.name
+                n_suffix = 1
+                while dest.exists():
+                    dest = failed_dir / f"{path.stem}.{n_suffix}{path.suffix}"
+                    n_suffix += 1
+                try:
+                    path.replace(dest)
+                    self.log("parked malformed persisted batch "
+                             f"{path.name} in queue/failed/")
+                except OSError as e:
+                    self.log(f"could not park malformed batch {path.name}: {e}")
                 continue
             batch = {"rid": data["rid"], "messages": data["messages"],
                      "chars": data.get("chars") or 0,

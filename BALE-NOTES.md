@@ -43,7 +43,17 @@ Bale ◀──sendMessage/sendFile── daemon
   usage; concurrent presses share one fetch and one reply per chat.
 - While a request is pending: typing indicator refreshed every 4s
   (Bale typing lasts ~6s) plus a thinking placeholder message
-  (`thinking_text`, Persian by default) deleted on delivery. The
+  (`thinking_text`, Persian by default) with an inline glass cancel
+  button (`__cancel__`, handled locally like `/cancel`), deleted on
+  delivery. The worker edits that same bubble during long work via
+  `python3 -m bridge.status <rid> "⏳ …"` (queue/status/<rid>.json,
+  consumed by the daemon's 1s status loop; creates the bubble on
+  demand if none is live), and the daemon auto-refreshes a stale
+  bubble with elapsed time every `thinking_auto_update_seconds`
+  (default 60, 0 disables), preserving the worker's stage line. The
+  sleep worker sends the bubble immediately on queueing and stores
+  `status_message_id` in D1; the daemon adopts it on drain (orphan
+  bubbles from merged/redelivered updates are deleted). The
   placeholder mapping persists in `thinking.json` (atomic, 0600);
   a startup sweep removes orphan bubbles and turns parked requests'
   bubbles into a clear failure reason. Live bubbles are kept.
@@ -244,7 +254,7 @@ python3 tests/test_extras.py      # transcribe/status panel/installer
 python3 tests/test_bale_shim.py   # send-bale shim + hook payload
 python3 tests/test_sleep_wake.py  # sleep sync client/drain/config
 node --test sleep-worker/tests/worker.test.mjs  # sleep worker
-# 295 Python checks + 13 worker tests at 1.3.2
+# 306 Python checks + 15 worker tests at 1.4.0
 ```
 
 ## Security review
@@ -283,7 +293,7 @@ the next poll from the saved offset.
 ## Versioning
 
 Semantic versioning: breaking change → major, new feature → minor,
-bug fix → patch. Current version: 1.3.2
+bug fix → patch. Current version: 1.4.0
 (`bridge/__init__.py: __version__`). Every update bumps the version
 by its importance and gets Persian notes in CHANGELOG.md (and a
 GitHub Release when the maintainer publishes one).

@@ -154,9 +154,13 @@ class SleepWorkerClient:
     def health(self):
         return self.request("GET", "/health")
 
-    def heartbeat(self, unanswered_claimed: int = 0):
-        return self.request("POST", "/heartbeat",
-                            {"unanswered_claimed": int(unanswered_claimed)})
+    def heartbeat(self, unanswered_claimed: int = 0, last_usage=None):
+        payload = {"unanswered_claimed": int(unanswered_claimed)}
+        if isinstance(last_usage, dict) and last_usage.get("text"):
+            payload["last_usage"] = {
+                "text": str(last_usage["text"])[:1000],
+                "ts": int(last_usage.get("ts") or 0)}
+        return self.request("POST", "/heartbeat", payload)
 
     def fetch_queue(self, after_id: int = 0, limit: int = 50):
         limit = max(1, min(200, int(limit)))
@@ -258,7 +262,17 @@ def drain_cloud_queue(cfg: Config, handle_update, *, client=None,
                 ack_ids.append(row_id)
                 continue
             try:
-                handle_update(update)
+                # Pass the sleep worker's status bubble id when the
+                # handler accepts it, so the daemon adopts that one
+                # bubble instead of sending a second.
+                import inspect
+                if "status_message_id" in inspect.signature(
+                        handle_update).parameters:
+                    handle_update(
+                        update,
+                        status_message_id=row.get("status_message_id"))
+                else:
+                    handle_update(update)
             except Exception as e:
                 failed += 1
                 log(f"sleep drain: handle failed update={uid}: "
@@ -286,13 +300,15 @@ class SleepSyncThread(threading.Thread):
     """
 
     def __init__(self, cfg: Config, handle_update, *, log,
-                 unanswered_claimed=lambda: 0, client=None,
+                 unanswered_claimed=lambda: 0, last_usage=lambda: None,
+                 client=None,
                  drained: DrainedIds | None = None):
         super().__init__(daemon=True, name="sleep-sync")
         self.cfg = cfg
         self.handle_update = handle_update
         self.log = log
         self.unanswered_claimed = unanswered_claimed
+        self.last_usage = last_usage
         self.client = client or SleepWorkerClient(cfg)
         self.drained = drained or DrainedIds(cfg.queue_path)
         self._stop_event = threading.Event()
@@ -303,8 +319,12 @@ class SleepSyncThread(threading.Thread):
     def tick(self, *, drain: bool = True) -> dict:
         result = {}
         try:
+            try:
+                usage = self.last_usage()
+            except Exception:
+                usage = None
             result["heartbeat"] = self.client.heartbeat(
-                self.unanswered_claimed())
+                self.unanswered_claimed(), last_usage=usage)
         except Exception as e:
             self.log(f"sleep heartbeat failed: {scrub(str(e))[:160]}")
             result["heartbeat_error"] = True

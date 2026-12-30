@@ -36,6 +36,11 @@ const BUTTON_CMDS = {
 };
 const LOCAL_COMMANDS = new Set(
   ["/start", "/help", "/ping", "/status", "/tokens", "/cancel", "/voice"]);
+// Live status bubble, sent the moment a message queues in sleep (the
+// local daemon adopts it on drain and edits it during long work).
+export const STATUS_TEXT = "⏳ پیامت رسید، دارم جواب می‌دم…";
+export const STATUS_CANCEL = { inline_keyboard: [[
+  { text: "🛑 لغو", callback_data: "__cancel__" }]] };
 
 // ---------------------------------------------------------------- schema
 let schemaPromise = null;
@@ -52,7 +57,13 @@ export function ensureSchema(env) {
            payload TEXT,
            ts INTEGER,
            done INTEGER DEFAULT 0,
-           acked_at INTEGER)`).run();
+           acked_at INTEGER,
+           status_message_id INTEGER)`).run();
+      // Older deployments: add the column in place (duplicate-column
+      // on fresh schemas is expected and ignored).
+      await env.DB.prepare(
+        `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`
+      ).run().catch(() => {});
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)`).run();
       await env.DB.prepare(
@@ -136,6 +147,13 @@ async function lastHandledUpdateId(env) {
   return r && r.m !== null ? Number(r.m) : null;
 }
 function nowSec() { return Math.floor(Date.now() / 1000); }
+export function ageFa(seconds) {
+  const s = Math.max(0, Math.floor(seconds) || 0);
+  if (s < 90) return "همین الان ثبت شده";
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))} دقیقه پیش ثبت شده`;
+  if (s < 86400) return `${Math.max(1, Math.floor(s / 3600))} ساعت پیش ثبت شده`;
+  return `${Math.max(1, Math.floor(s / 86400))} روز پیش ثبت شده`;
+}
 async function heartbeatAge(env, now) {
   const v = await getMeta(env, "last_poll");
   return v === null ? null : now - Number(v);
@@ -365,10 +383,28 @@ async function handleLocalCommand(env, msg, cmd, now) {
       + `pending ابری: ${await pendingCount(env)}\nسن ضربان: ${ageText}\n`
       + "مدل بیدار نشد.";
   } else if (cmd === "/tokens") {
-    text = awake
-      ? "مصرف توکن را daemon محلی جواب می‌دهد؛ یک بار دیگر بزن."
-      : "خوابم و عدد زنده مصرف توکن ندارم؛ عدد ساختگی هم نمی‌گم. مدل بیدار نشد.";
+    if (awake) {
+      text = "مصرف توکن را daemon محلی جواب می‌دهد؛ یک بار دیگر بزن.";
+    } else {
+      // Last figure the daemon saw/recorded while awake, synced on
+      // heartbeat — shown with its age, never as a live number.
+      const lastText = await getMeta(env, "last_usage_text");
+      const lastTs = Number(await getMeta(env, "last_usage_ts")) || 0;
+      text = lastText
+        ? `${lastText}\n(خوابم؛ این آخرین عدد ثبت‌شده است، ${ageFa(now - lastTs)}.)`
+        : "خوابم و هنوز عدد ثبت‌شده‌ای از مصرف توکن ندارم؛ "
+          + "وقتی بیدار شدم ثبتش می‌کنم. مدل بیدار نشد.";
+    }
   } else if (cmd === "/cancel") {
+    const bubbles = await env.DB.prepare(
+      "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? "
+      + "AND message_id<? AND status_message_id IS NOT NULL"
+    ).bind(chatId, Number(msg.message_id) || 0).all().catch(() => null);
+    for (const r of (bubbles && bubbles.results) || []) {
+      await bale(env, "deleteMessage",
+        { chat_id: chatId, message_id: r.status_message_id })
+        .catch(() => {});
+    }
     const res = await env.DB.prepare(
       "UPDATE queue SET done=1, acked_at=? WHERE done=0 AND chat_id=? "
       + "AND message_id<?"
@@ -388,6 +424,17 @@ async function handleLocalCommand(env, msg, cmd, now) {
   }
   const sent = await bale(env, "sendMessage", { chat_id: chatId, text });
   return sent && sent.ok ? text : null;
+}
+
+async function sendStatusBubble(env, chatId) {
+  await bale(env, "sendChatAction",
+    { chat_id: chatId, action: "typing" }).catch(() => {});
+  const sent = await bale(env, "sendMessage", {
+    chat_id: chatId, text: STATUS_TEXT, reply_markup: STATUS_CANCEL });
+  const mid = sent && sent.ok && sent.result
+    && Number.isInteger(sent.result.message_id)
+    ? sent.result.message_id : null;
+  return mid;
 }
 
 // --------------------------------------------------------------- webhook in
@@ -430,6 +477,38 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
       return { ok: true, local_command: cmd, queued: false, wake: "none" };
     }
   }
+  if (cq && cq.data === "__cancel__") {
+    // Glass cancel under the status bubble: local, never queued.
+    const chatId = actorMsg.chat.id;
+    const before = Number(actorMsg.message_id) || 0;
+    const bubbles = await env.DB.prepare(
+      "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? "
+      + "AND message_id<? AND status_message_id IS NOT NULL"
+    ).bind(chatId, before).all().catch(() => null);
+    const res = await env.DB.prepare(
+      "UPDATE queue SET done=1, acked_at=? WHERE done=0 AND chat_id=? "
+      + "AND message_id<?"
+    ).bind(now, chatId, before).run();
+    const n = (res.meta && res.meta.changes) || 0;
+    for (const r of (bubbles && bubbles.results) || []) {
+      await bale(env, "deleteMessage",
+        { chat_id: chatId, message_id: r.status_message_id })
+        .catch(() => {});
+    }
+    await bale(env, "deleteMessage",
+      { chat_id: chatId, message_id: before }).catch(() => {});
+    await bale(env, "answerCallbackQuery", {
+      callback_query_id: cq.id,
+      text: n ? "🛑 لغو شد." : "صف خالیه." }).catch(() => {});
+    if (n) {
+      await bale(env, "sendMessage",
+        { chat_id: chatId, text: "🛑 درخواست در صف ابری لغو شد." })
+        .catch(() => {});
+    }
+    await deleteMeta(env, "wake_backoff_state").catch(() => {});
+    return { ok: true, local_command: "__cancel__", queued: false,
+             wake: "none", cancelled: n };
+  }
   if (cq) {
     // Ack the tap immediately; the work itself queues + wakes.
     await bale(env, "answerCallbackQuery",
@@ -443,6 +522,27 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   ).bind(upd.update_id, messageId, actorMsg.chat.id, actor.id,
          JSON.stringify(upd), now).run();
   const inserted = !!(ins.meta && ins.meta.changes);
+  // Live status bubble immediately, even in sleep. Edits get none
+  // (the original bubble is still up). A redelivery whose bubble
+  // send failed before retries here; a done row never re-bubbles.
+  let statusMessageId = null;
+  if (upd.message || cq) {
+    const row = await env.DB.prepare(
+      "SELECT done,status_message_id FROM queue WHERE update_id=?"
+    ).bind(upd.update_id).first().catch(() => null);
+    if (row && !row.done) {
+      statusMessageId = row.status_message_id || null;
+      if (!statusMessageId) {
+        statusMessageId = await sendStatusBubble(env, actorMsg.chat.id);
+        if (statusMessageId) {
+          await env.DB.prepare(
+            "UPDATE queue SET status_message_id=? WHERE update_id=? "
+            + "AND status_message_id IS NULL"
+          ).bind(statusMessageId, upd.update_id).run().catch(() => {});
+        }
+      }
+    }
+  }
   const pending = await pendingCount(env);
   // Redelivery of an already-done row must not wake again.
   let wake = "none";
@@ -454,7 +554,8 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
     wake = await wakeEmail(env, { pending, unansweredClaimed: claimed },
                            opts.smtp);
   }
-  return { ok: true, queued: inserted, duplicate: !inserted, pending, wake };
+  return { ok: true, queued: inserted, duplicate: !inserted, pending,
+           wake, status_message_id: statusMessageId };
 }
 
 // ---------------------------------------------------------------- cleanup
@@ -526,6 +627,15 @@ export default {
       const prevAge = await heartbeatAge(env, now);
       const wasAsleep = prevAge === null || prevAge >= LEASE_TTL;
       await setMeta(env, "last_poll", now);
+      const lu = body.last_usage;
+      if (lu && typeof lu.text === "string" && lu.text.trim()
+          && Number.isInteger(lu.ts) && lu.ts > 0) {
+        const prevTs = Number(await getMeta(env, "last_usage_ts")) || 0;
+        if (lu.ts >= prevTs) {
+          await setMeta(env, "last_usage_text", lu.text.slice(0, 1000));
+          await setMeta(env, "last_usage_ts", lu.ts);
+        }
+      }
       const claimed = Number.isInteger(body.unanswered_claimed)
         ? Math.max(0, Math.min(1000, body.unanswered_claimed)) : 0;
       await setMeta(env, "unanswered_claimed", claimed);
@@ -551,13 +661,15 @@ export default {
       const limit = Math.max(1, Math.min(
         200, Number(url.searchParams.get("limit")) || 50));
       const res = await env.DB.prepare(
-        "SELECT id,update_id,payload,ts FROM queue WHERE done=0 AND id>? "
+        "SELECT id,update_id,payload,ts,status_message_id FROM queue "
+        + "WHERE done=0 AND id>? "
         + "ORDER BY id LIMIT ?"
       ).bind(after, limit).all();
       const rows = (res.results || []).map((r) => {
         let update = null;
         try { update = JSON.parse(r.payload); } catch (e) { /* malformed */ }
-        return { id: r.id, update_id: r.update_id, ts: r.ts, update };
+        return { id: r.id, update_id: r.update_id, ts: r.ts, update,
+                 status_message_id: r.status_message_id ?? null };
       });
       return Response.json({ ok: true, rows });
     }

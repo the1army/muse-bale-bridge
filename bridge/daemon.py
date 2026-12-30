@@ -14,8 +14,11 @@ Reliability rules:
 - Reply delivery tracks attempts in-file with backoff; poison replies are
   parked in queue/failed, cancelled replies are suppressed, and nothing
   is ever sent to a chat outside the allowlist.
-- While a request is pending, a typing indicator is refreshed; a
-  "thinking" placeholder message is edited away on delivery if sent.
+- While a request is pending, a typing indicator is refreshed and a
+  live status bubble ("thinking" placeholder, with an inline cancel
+  button) shows progress: the worker edits it in place via
+  queue/status/<id>.json during long work, the daemon auto-refreshes
+  it with elapsed time, and it is deleted on delivery.
 - Single instance via flock; graceful SIGTERM/SIGINT shutdown.
 """
 from __future__ import annotations
@@ -78,6 +81,13 @@ REPLY_BUTTONS = {"keyboard": [[{"text": "🏓 پینگ"}, {"text": "📊 وضع�
 BUTTON_CMDS = {"🏓 پینگ": "/ping", "📊 وضعیت": "/status",
                "🪙 مصرف توکن ها": "/tokens", "🪙 توکن‌ها": "/tokens",
                "🛑 لغو": "/cancel"}
+# Inline (glass) cancel under the live status bubble, like the
+# Telegram bridge: one tap cancels the pending work in this chat.
+# Inline only — the status bubble never carries the reply keyboard,
+# so deleting it cannot drop the persistent 2x2 in Bale clients.
+STATUS_CANCEL = {"inline_keyboard": [[{"text": "🛑 لغو",
+                                       "callback_data": "__cancel__"}]]}
+STATUS_TEXT_CAP = 500
 
 _MONTHS_FA = {"Jan": "ژانویه", "Feb": "فوریه", "Mar": "مارس",
               "Apr": "آوریل", "May": "مه", "Jun": "ژوئن", "Jul": "ژوئیه",
@@ -188,7 +198,18 @@ def fetch_usage():
         return None
 
 
-def usage_reply(snap) -> str:
+def _age_fa(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return "همین الان"
+    if seconds < 3600:
+        return f"{max(1, seconds // 60)} دقیقه پیش"
+    if seconds < 86400:
+        return f"{max(1, seconds // 3600)} ساعت پیش"
+    return f"{max(1, seconds // 86400)} روز پیش"
+
+
+def usage_reply(snap, *, last: bool = False, now: float | None = None) -> str:
     lines = ["🪙 مصرف میوز"]
     if snap and snap.get("weekly_used_pct") is not None:
         used = snap["weekly_used_pct"]
@@ -202,7 +223,14 @@ def usage_reply(snap) -> str:
         rem = snap.get("extra_remaining_billions")
         rem_text = f"، {rem:g} میلیارد توکن مانده" if rem is not None else ""
         lines.append(f"مصرف اضافه: {eu}٪ استفاده شده{rem_text}")
-    lines.append("زنده خوانده شد؛ مدل بیدار نشد.")
+    if last:
+        ts = snap.get("ts") if snap else None
+        when = _age_fa((now or time.time()) - ts) if isinstance(
+            ts, (int, float)) and not isinstance(ts, bool) else "نامشخص"
+        lines.append(f"آخرین ثبت: {when} (وقتی بیدار بودم)؛ "
+                     "عدد زنده نیست. مدل بیدار نشد.")
+    else:
+        lines.append("زنده خوانده شد؛ مدل بیدار نشد.")
     return "\n".join(lines)
 
 
@@ -225,6 +253,19 @@ class Daemon:
         self._thinking_lock = threading.Lock()
         loaded = load_json(self._thinking_path, {})
         self._thinking: dict[str, dict] = loaded if isinstance(loaded, dict) else {}
+        # Legacy bubbles (older daemon) may lack base_text/text/
+        # updated_at/custom; normalize so auto-refresh never treats
+        # them as frozen/unknown.
+        for _info in self._thinking.values():
+            if isinstance(_info, dict):
+                self._normalize_thinking(_info)
+        # Last token-usage snapshot actually seen, persisted so the
+        # sleep worker can show it (with its age) while asleep.
+        self._usage_path = self.base / "usage_last.json"
+        _usage = load_json(self._usage_path, None)
+        self._last_usage: dict | None = _usage if isinstance(
+            _usage, dict) and _usage.get("weekly_used_pct") is not None else None
+        self._usage_lock = threading.Lock()
         # Conversation history, local only (history.jsonl next to queue/).
         self._history_path = cfg.queue_path.parent / "history.jsonl"
         self._history_lock = threading.Lock()
@@ -236,6 +277,10 @@ class Daemon:
         self._media_pool = ThreadPoolExecutor(max_workers=2,
                                               thread_name_prefix="media")
         self._inflight_update_id: int | None = None
+        # Status bubble the sleep worker already sent for the update
+        # being handled (adopted instead of sending a second bubble).
+        self._inflight_status_message_id: int | None = None
+        self._inflight_status_consumed = False
         # /tokens single-flight state: concurrent presses coalesce into
         # one subscription-status run and one reply per waiting chat.
         self._tokens_lock = threading.Lock()
@@ -319,6 +364,7 @@ class Daemon:
         name = p.name.lower()
         if (name in ("config.json", "daemon.log", "state.json",
                      "cancelled.json", "history.jsonl", "thinking.json",
+                     "usage_last.json",
                      "secrets.local.json", "voice_prefs.json",
                      "sleep-drained.json")
                 or name.startswith((".env", "config.json.bak"))
@@ -341,26 +387,264 @@ class Daemon:
         except OSError:
             pass
 
-    def send_thinking(self, rid: str, chat_id: int, thread=None) -> None:
+    def _normalize_thinking(self, info: dict) -> dict:
+        created = info.get("created_at")
+        if not isinstance(created, (int, float)) or isinstance(created, bool):
+            created = time.time()
+            info["created_at"] = created
+        if not isinstance(info.get("updated_at"), (int, float)) \
+                or isinstance(info.get("updated_at"), bool):
+            info["updated_at"] = created
+        base = info.get("base_text") or info.get("text") \
+            or self.cfg.thinking_text or "⏳ پیامت رسید، دارم جواب می‌دم…"
+        info["base_text"] = base
+        if not info.get("text"):
+            info["text"] = base
+        info.setdefault("custom", False)
+        return info
+
+    def _edit_or_replace_status(self, rid: str, info: dict,
+                                text: str) -> int | None:
+        """Edit bubble; on failure retry without markup, then
+        delete+resend. Returns live message_id or None. Failures are
+        logged (never silent) so a frozen bubble is diagnosable."""
+        chat_id, mid = info.get("chat_id"), info.get("message_id")
+        r = self._edit_status_message(chat_id, mid, text)
+        if r.get("ok") or "not modified" in str(
+                r.get("description", "")).lower():
+            return mid
+        self.log(f"status edit failed {rid}: "
+                 f"{scrub(str(r.get('description', r)), self.cfg.bot_token)[:160]}")
+        # Markup may be what Bale rejects (e.g. bubble sent by the
+        # sleep worker / an older daemon): retry plain.
+        edit = getattr(self.client, "edit_message_text", None)
+        r2 = edit(chat_id, mid, text) if edit is not None else self.client.call(
+            "editMessageText",
+            {"chat_id": chat_id, "message_id": mid, "text": text},
+            timeout=20, retries=0)
+        if r2.get("ok") or "not modified" in str(
+                r2.get("description", "")).lower():
+            return mid
+        self.log(f"status plain edit failed {rid}: "
+                 f"{scrub(str(r2.get('description', r2)), self.cfg.bot_token)[:160]}")
+        self.client.call("deleteMessage",
+                         {"chat_id": chat_id, "message_id": mid},
+                         timeout=10, retries=0)
+        sent = self.client.send_message(chat_id, text,
+                                        reply_markup=STATUS_CANCEL)
+        if not sent.get("ok"):
+            self.log(f"status resend failed {rid}: "
+                     f"{scrub(str(sent.get('description', sent)), self.cfg.bot_token)[:160]}")
+            return None
+        return (sent.get("result") or {}).get("message_id")
+
+    def _edit_status_message(self, chat_id, message_id, text) -> dict:
+        """Edit a status bubble in place, keeping its cancel button."""
+        edit = getattr(self.client, "edit_message_text", None)
+        if edit is not None:
+            return edit(chat_id, message_id, text,
+                        reply_markup=STATUS_CANCEL)
+        return self.client.call(
+            "editMessageText",
+            {"chat_id": chat_id, "message_id": message_id, "text": text,
+             "reply_markup": STATUS_CANCEL}, timeout=20, retries=0)
+
+    def send_thinking(self, rid: str, chat_id: int, thread=None,
+                      text: str | None = None,
+                      status_message_id: int | None = None) -> None:
+        """Send (or adopt the sleep worker's) live status bubble.
+
+        One bubble per request: batching and redelivery dedupe on rid.
+        ``text`` overrides the initial text (worker progress creating a
+        bubble on demand); ``status_message_id`` adopts a bubble the
+        sleep worker already sent while asleep, so the user sees
+        exactly one status message from arrival to final reply."""
         if self.cfg.typing_indicator:
             self.client.send_chat_action(chat_id, "typing", thread)
-        if self.cfg.thinking_text:
+        with self._thinking_lock:
+            if rid in self._thinking:
+                return  # batch: one bubble per request
+        initial = (text or self.cfg.thinking_text or "").strip()
+        if status_message_id is None \
+                and self._inflight_status_message_id is not None:
+            status_message_id = self._inflight_status_message_id
+        if status_message_id is not None:
+            self._inflight_status_consumed = True
+            now = time.time()
+            with self._thinking_lock:
+                self._thinking[rid] = {
+                    "chat_id": chat_id, "message_id": status_message_id,
+                    "created_at": now, "updated_at": now,
+                    "base_text": initial or self.cfg.thinking_text,
+                    "text": initial or self.cfg.thinking_text,
+                    "custom": bool(text)}
+                self._save_thinking()
+            if text:
+                self.update_status(rid, text)
+            return
+        if not initial:
+            return
+        # No reply keyboard here: deleting a keyboard-bearing
+        # placeholder can drop the persistent 2x2 in Bale clients.
+        # The inline cancel button is safe (glass, not reply).
+        r = self.client.send_message(chat_id, initial, thread=thread,
+                                     reply_markup=STATUS_CANCEL)
+        if r.get("ok"):
+            now = time.time()
+            with self._thinking_lock:
+                self._thinking[rid] = {
+                    "chat_id": chat_id,
+                    "message_id": (r.get("result") or {}).get("message_id"),
+                    "created_at": now, "updated_at": now,
+                    "base_text": initial, "text": initial,
+                    "custom": bool(text)}
+                self._save_thinking()
+
+    def update_status(self, rid: str, text: str) -> bool:
+        """Worker progress: edit the live bubble to the current stage.
+
+        Creates the bubble if none is live (e.g. thinking_text empty
+        or the first send failed). Same-text updates just refresh the
+        timestamp/typing, never a pointless edit. A failed edit falls
+        back to delete + fresh bubble so progress stays visible."""
+        text = " ".join(str(text or "").split())[:STATUS_TEXT_CAP].strip()
+        if not text or self.queue.is_cancelled(rid):
+            return False
+        with self._thinking_lock:
+            info = dict(self._thinking.get(rid) or {})
+        if not info.get("message_id"):
+            req = load_json(self.queue.request_path(rid), {})
+            chat_id = req.get("chat_id") if isinstance(req, dict) else None
+            if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+                return False
+            self.send_thinking(rid, chat_id, text=text)
+            with self._thinking_lock:
+                return rid in self._thinking
+        if self.cfg.typing_indicator:
+            self.client.send_chat_action(info["chat_id"], "typing")
+        if info.get("text") == text and info.get("custom"):
             with self._thinking_lock:
                 if rid in self._thinking:
-                    return  # batch: one bubble per request
-            # No reply keyboard here: deleting a keyboard-bearing
-            # placeholder can drop the persistent 2x2 in Bale clients.
-            r = self.client.send_message(chat_id, self.cfg.thinking_text,
-                                         thread=thread)
-            if r.get("ok"):
-                with self._thinking_lock:
-                    self._thinking[rid] = {
-                        "chat_id": chat_id,
-                        "message_id": (r.get("result") or {}).get("message_id"),
-                        "created_at": time.time()}
+                    self._thinking[rid]["updated_at"] = time.time()
                     self._save_thinking()
+            return True
+        new_mid = self._edit_or_replace_status(rid, info, text)
+        if new_mid is None:
+            return False
+        info["message_id"] = new_mid
+        now = time.time()
+        with self._thinking_lock:
+            if rid not in self._thinking:
+                return False  # delivered/cancelled while editing
+            self._thinking[rid].update(
+                message_id=info["message_id"], base_text=text, text=text,
+                custom=True, updated_at=now)
+            self._save_thinking()
+        return True
+
+    def process_status_updates(self) -> int:
+        """Consume queue/status/<rid>.json progress files (worker ->
+        bubble). Invalid/orphan files are dropped, never wedging."""
+        n = 0
+        for path in self.queue.pending_status():
+            rid = path.stem
+            data = load_json(path, {})
+            text = data.get("text") if isinstance(data, dict) else None
+            try:
+                if isinstance(text, str) and text.strip() \
+                        and not self.queue.is_cancelled(rid) \
+                        and (rid in self._thinking
+                             or self.queue.request_path(rid).exists()):
+                    if self.update_status(rid, text):
+                        n += 1
+                path.unlink()
+            except OSError:
+                pass
+            except Exception as e:
+                self.log(f"status update failed {rid}: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        return n
+
+    @staticmethod
+    def _elapsed_fa(seconds: float) -> str:
+        minutes = max(1, int(seconds // 60))
+        return f"{minutes} دقیقه"
+
+    def refresh_stale_status(self, now: float | None = None) -> int:
+        """Auto-refresh: a bubble untouched for the configured
+        interval gets an elapsed-time line, so long work never looks
+        stuck even when the worker forgets to report a stage. The
+        worker's own stage text is preserved as the first line."""
+        interval = self.cfg.thinking_auto_update_seconds
+        if not interval:
+            return 0
+        now = time.time() if now is None else now
+        n = 0
+        with self._thinking_lock:
+            items = [(rid, dict(info)) for rid, info
+                     in self._thinking.items()]
+        for rid, info in items:
+            if not info.get("message_id"):
+                continue
+            info = self._normalize_thinking(info)
+            created = info["created_at"]
+            updated = info["updated_at"]
+            # Generic (non-stage) bubbles refresh sooner (30s) so a
+            # long wait shows elapsed time quickly; stage bubbles
+            # keep the configured interval.
+            due = interval if info.get("custom") else min(interval, 30)
+            if now - created < due or now - updated < due:
+                continue
+            if self.queue.is_cancelled(rid):
+                continue
+            base = (info.get("base_text") or info.get("text")
+                    or self.cfg.thinking_text or "").strip()
+            if "هنوز دارم کار می‌کنم" in base:
+                base = (self.cfg.thinking_text or "").strip()
+            elapsed = self._elapsed_fa(now - created)
+            if info.get("custom") and base:
+                shown = f"{base}\n⏳ {elapsed} گذشته، هنوز در حال انجامم…"
+            else:
+                shown = (f"⏳ هنوز دارم کار می‌کنم… "
+                         f"({elapsed} گذشته)")
+            if shown == info.get("text") and now - updated < interval:
+                continue
+            new_mid = self._edit_or_replace_status(rid, info, shown)
+            if new_mid is not None:
+                with self._thinking_lock:
+                    if rid in self._thinking:
+                        self._thinking[rid].update(
+                            message_id=new_mid, text=shown,
+                            base_text=info["base_text"],
+                            custom=bool(info.get("custom")),
+                            created_at=created, updated_at=now)
+                        self._save_thinking()
+                n += 1
+        return n
+
+    def _status_loop(self) -> None:
+        """1s loop: worker progress files -> bubble edits, plus the
+        elapsed-time auto-refresh. Never dies."""
+        while not self._stop.wait(1):
+            try:
+                self.process_status_updates()
+                self.refresh_stale_status()
+            except Exception as e:
+                self.log(f"status loop error: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+
+    def _drop_status_file(self, rid: str) -> None:
+        try:
+            self.queue.status_path(rid).unlink()
+        except OSError:
+            pass
 
     def clear_thinking(self, rid: str) -> None:
+        self._drop_status_file(rid)
         with self._thinking_lock:
             info = self._thinking.pop(rid, None)
             if info is not None:
@@ -373,13 +657,19 @@ class Daemon:
 
     def fail_thinking(self, rid: str, text: str) -> None:
         """Turn the thinking bubble into a clear failure reason."""
+        self._drop_status_file(rid)
         with self._thinking_lock:
             info = self._thinking.pop(rid, None)
             if info is not None:
                 self._save_thinking()
         if info and info.get("message_id"):
-            r = self.client.edit_message_text(info["chat_id"],
-                                              info["message_id"], text)
+            edit = getattr(self.client, "edit_message_text", None)
+            r = edit(info["chat_id"], info["message_id"], text) \
+                if edit is not None else self.client.call(
+                    "editMessageText",
+                    {"chat_id": info["chat_id"],
+                     "message_id": info["message_id"], "text": text},
+                    timeout=20, retries=0)
             if not r.get("ok"):
                 self.client.call("deleteMessage",
                                  {"chat_id": info["chat_id"],
@@ -526,14 +816,37 @@ class Daemon:
             return str(uuid.uuid5(uuid.NAMESPACE_URL, f"bale-update:{uid}"))
         return str(uuid.uuid4())
 
-    def handle_update(self, upd: dict) -> None:
+    def handle_update(self, upd: dict,
+                      status_message_id: int | None = None) -> None:
         uid = upd.get("update_id")
         self._inflight_update_id = uid if isinstance(uid, int) \
             and not isinstance(uid, bool) else None
+        self._inflight_status_message_id = (
+            status_message_id
+            if isinstance(status_message_id, int)
+            and not isinstance(status_message_id, bool) else None)
+        self._inflight_status_consumed = False
         try:
             self._handle_update_inner(upd)
         finally:
+            # A sleep-worker bubble that no request adopted (local
+            # command, edit, redelivery, merged batch member) must
+            # not hang in the chat forever.
+            if self._inflight_status_message_id is not None \
+                    and not self._inflight_status_consumed:
+                msg = upd.get("message") or upd.get("edited_message") \
+                    or (upd.get("callback_query") or {}).get("message") \
+                    or {}
+                chat_id = (msg.get("chat") or {}).get("id")
+                if isinstance(chat_id, int):
+                    self.client.call(
+                        "deleteMessage",
+                        {"chat_id": chat_id,
+                         "message_id": self._inflight_status_message_id},
+                        timeout=10, retries=0)
             self._inflight_update_id = None
+            self._inflight_status_message_id = None
+            self._inflight_status_consumed = False
 
     def _handle_update_inner(self, upd: dict) -> None:
         if upd.get("message"):
@@ -575,6 +888,32 @@ class Daemon:
             self._answer_callback(cq.get("id"))
             return
         data = cq.get("data") or ""
+        if data == "__cancel__":
+            # Glass cancel under the live status bubble: local, like
+            # /cancel — never queues work or wakes the model.
+            scope = None if self.cfg.is_owner(sender.get("id")) \
+                else sender.get("id")
+            rids = self.queue.cancel_all(chat_id, user_id=scope)
+            rids = rids + ["batch"] * self._discard_batch(
+                chat_id, sender.get("id"))
+            for rid in rids:
+                self.clear_thinking(rid)
+            self._answer_callback(
+                cq.get("id"),
+                "🛑 لغو شد." if rids else "صف خالیه.")
+            if rids:
+                self.send_text(chat_id, "🛑 درخواست در صف لغو شد.",
+                               m.get("message_thread_id"),
+                               reply_markup=REPLY_BUTTONS)
+            else:
+                # Stale bubble with nothing pending: remove it.
+                if m.get("message_id"):
+                    self.client.call(
+                        "deleteMessage",
+                        {"chat_id": chat_id,
+                         "message_id": m["message_id"]},
+                        timeout=10, retries=0)
+            return
         if data.startswith("voice:"):
             preset = data.split(":", 1)[1]
             if self.voice_prefs.set(sender.get("id"), preset):
@@ -977,6 +1316,46 @@ class Daemon:
                 f"ادعاهای فعال: {self.queue.active_claims(self.cfg.claim_lease_seconds)}، "
                 f"آپ‌تایم: {up // 3600} ساعت و {(up % 3600) // 60} دقیقه.")
 
+    def record_usage(self, snap) -> None:
+        if not snap or snap.get("weekly_used_pct") is None:
+            return
+        with self._usage_lock:
+            self._last_usage = dict(snap)
+            try:
+                atomic_write(self._usage_path, self._last_usage)
+            except OSError:
+                pass
+
+    def last_usage_payload(self) -> dict | None:
+        """For sleep heartbeat: preformatted last-seen usage + ts."""
+        with self._usage_lock:
+            snap = dict(self._last_usage) if self._last_usage else None
+        if not snap:
+            return None
+        # No age line here: the worker appends the age at display
+        # time, so it stays truthful however long the sleep lasts.
+        text = usage_reply(snap).rsplit("\n", 1)[0]
+        return {"text": text,
+                "ts": int(snap.get("ts") or time.time())}
+
+    def refresh_usage_once(self) -> bool:
+        try:
+            snap = fetch_usage()
+        except Exception:
+            snap = None
+        if snap:
+            self.record_usage(snap)
+            return True
+        return False
+
+    def _usage_loop(self) -> None:
+        # Keep a fresh last-seen figure while awake so the sleep
+        # worker can answer /tokens with it (never a live claim).
+        self.refresh_usage_once()
+        interval = max(60, self.cfg.usage_refresh_seconds)
+        while not self._stop.wait(interval):
+            self.refresh_usage_once()
+
     def request_tokens_reply(self, chat_id: int, thread=None):
         """Async /tokens: never block the poll loop on subscription-status.
 
@@ -1004,9 +1383,15 @@ class Daemon:
                     snap = fetch_usage()
                 except Exception:
                     snap = None
-                reply = (usage_reply(snap) if snap else
-                         "🪙 مصرف میوز\n"
-                         "الان نتوانستم مقدار مصرف را بخوانم؛ مدل بیدار نشد.")
+                if snap:
+                    self.record_usage(snap)
+                    reply = usage_reply(snap)
+                elif self._last_usage:
+                    reply = usage_reply(self._last_usage, last=True)
+                else:
+                    reply = ("🪙 مصرف میوز\n"
+                             "الان نتوانستم مقدار مصرف را بخوانم و "
+                             "ثبت قبلی هم ندارم؛ مدل بیدار نشد.")
                 # Take waiters after the fetch so presses during it
                 # coalesce into this batch (one fetch, one reply).
                 with self._tokens_lock:
@@ -1564,11 +1949,15 @@ class Daemon:
                 self.cfg, self.handle_update, log=self.log,
                 unanswered_claimed=lambda: self.queue.active_claims(
                     self.cfg.claim_lease_seconds),
+                last_usage=self.last_usage_payload,
                 drained=self._sleep_drained)
             self._startup_hb = {}
             for attempt in range(3):
                 try:
-                    hb = self._sleep_thread.client.heartbeat()
+                    hb = self._sleep_thread.client.heartbeat(
+                        self.queue.active_claims(
+                            self.cfg.claim_lease_seconds),
+                        last_usage=self.last_usage_payload())
                     self._startup_hb = hb if isinstance(hb, dict) else {}
                     self.log("sleep heartbeat on startup: "
                              f"reclaim={hb.get('reclaim')} "
@@ -1649,6 +2038,9 @@ class Daemon:
         self._resume_media()
         threading.Thread(target=self._reply_loop, daemon=True).start()
         threading.Thread(target=self._typing_loop, daemon=True).start()
+        threading.Thread(target=self._status_loop, daemon=True).start()
+        if self.cfg.usage_refresh_seconds:
+            threading.Thread(target=self._usage_loop, daemon=True).start()
         if self.cfg.sleep_wake_enabled and self._sleep_thread is not None:
             # First tick drains the sleep queue into the local queue.
             self._sleep_thread.start()

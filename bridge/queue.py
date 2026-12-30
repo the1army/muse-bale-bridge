@@ -10,6 +10,9 @@ Layout (compatible with v1 so the worker contract is unchanged):
   state.json                 {offset, seen_update_ids} (next to queue/)
   cancelled.json             tombstones so late replies never send
   queue/edits/<id>.json      message edits that arrived while claimed
+  queue/status/<id>.json     worker progress text for the live status
+                             bubble ({"text": "..."}; daemon edits the
+                             bubble in place and consumes the file)
   queue/batches/<id>.json    buffered consecutive messages, persisted
                              before the offset ack; flushed on recovery
 
@@ -29,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SUBDIRS = ("requests", "replies", "claims", "outbound", "failed", "media",
-           "edits", "batches")
+           "edits", "batches", "status")
 SEEN_CAP = 2000  # bounded dedupe memory
 
 
@@ -85,6 +88,13 @@ class FileQueue:
 
     def reply_path(self, rid: str) -> Path:
         return self.dir / "replies" / f"{rid}.json"
+
+    def status_path(self, rid: str) -> Path:
+        return self.dir / "status" / f"{rid}.json"
+
+    def pending_status(self) -> list[Path]:
+        return sorted((self.dir / "status").glob("*.json"),
+                      key=self._mtime)
 
     def put_request(self, req: dict) -> Path:
         path = self.request_path(req["id"])

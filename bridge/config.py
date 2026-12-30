@@ -54,7 +54,19 @@ class Config:
     queue_dir: str = "./queue"
     attachment_root: str = "outbox"
     rich_rtl: bool = False
-    thinking_text: str = "⏳ دارم فکر می‌کنم…"
+    # Live status bubble: sent the moment a message arrives, edited
+    # in place by the worker during long work (queue/status/<id>.json
+    # or `python3 -m bridge.status`), auto-refreshed with elapsed time
+    # every thinking_auto_update_seconds (0 disables the auto part),
+    # and deleted just before the final reply. Empty thinking_text
+    # disables the initial bubble (a worker status update can still
+    # create one on demand).
+    thinking_text: str = "⏳ پیامت رسید، دارم جواب می‌دم…"
+    thinking_auto_update_seconds: int = 60
+    # Last-seen token usage refresh while awake (seconds, 0=off):
+    # recorded locally + synced to the sleep worker so /tokens in
+    # sleep shows the last recorded figure with its age.
+    usage_refresh_seconds: int = 900
     typing_indicator: bool = True
     history_limit: int = 10
     history_char_cap: int = 6000
@@ -190,6 +202,8 @@ def validate(cfg: Config) -> Config:
                         ("batch_max_messages", 1, 100),
                         ("batch_max_chars", 100, 200000),
                         ("max_claim_attempts", 1, 20),
+                        ("thinking_auto_update_seconds", 0, 3600),
+                        ("usage_refresh_seconds", 0, 86400),
                         ("max_download_mb", 1, 100), ("max_upload_mb", 1, 200),
                         ("max_workers", 1, 32), ("claim_lease_seconds", 60, 86400),
                         ("poll_timeout_seconds", 0, 50)):

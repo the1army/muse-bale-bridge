@@ -26,6 +26,24 @@ class FakeDB {
   exec(sql, a) {
     const done = (changes = 0, rows = []) => ({ meta: { changes }, rows });
     if (sql.startsWith("CREATE TABLE")) return done();
+    if (sql.startsWith("ALTER TABLE")) return done();
+    if (sql.startsWith("SELECT done,status_message_id FROM queue")) {
+      const r = this.queue.find((x) => x.update_id === a[0]);
+      return done(0, r ? [{ done: r.done,
+        status_message_id: r.status_message_id ?? null }] : []);
+    }
+    if (sql.startsWith("UPDATE queue SET status_message_id=?")) {
+      const r = this.queue.find((x) => x.update_id === a[1]
+        && (x.status_message_id ?? null) === null);
+      if (!r) return done(0);
+      r.status_message_id = a[0]; return done(1);
+    }
+    if (sql.startsWith("SELECT status_message_id FROM queue")) {
+      return done(0, this.queue.filter((r) => !r.done
+        && r.chat_id === a[0] && r.message_id < a[1]
+        && (r.status_message_id ?? null) !== null)
+        .map((r) => ({ status_message_id: r.status_message_id })));
+    }
     if (sql === "SELECT v FROM meta WHERE k=?") {
       return done(0, this.meta.has(a[0]) ? [{ v: this.meta.get(a[0]) }] : []);
     }
@@ -55,10 +73,11 @@ class FakeDB {
     if (sql === "SELECT COUNT(*) AS c FROM queue WHERE done=0") {
       return done(0, [{ c: this.queue.filter((r) => !r.done).length }]);
     }
-    if (sql.startsWith("SELECT id,update_id,payload,ts FROM queue")) {
+    if (sql.startsWith("SELECT id,update_id,payload,ts,status_message_id FROM queue")) {
       return done(0, this.queue.filter((r) => !r.done && r.id > a[0])
-        .slice(0, a[1]).map(({ id, update_id, payload, ts }) =>
-          ({ id, update_id, payload, ts })));
+        .slice(0, a[1]).map((r) => ({ id: r.id, update_id: r.update_id,
+          payload: r.payload, ts: r.ts,
+          status_message_id: r.status_message_id ?? null })));
     }
     if (sql.startsWith("UPDATE queue SET done=1, acked_at=? WHERE id=?")) {
       const r = this.queue.find((x) => x.id === a[1] && !x.done);
@@ -110,6 +129,7 @@ function makeEnv(overrides = {}) {
 
 let baleCalls = [];
 let baleFailSend = false;
+let baleNextMessageId = 900;
 globalThis.fetch = async (url, init) => {
   baleCalls.push({ url: String(url), body: JSON.parse(init.body || "{}") });
   if (baleFailSend && String(url).endsWith("/sendMessage")) {
@@ -117,7 +137,9 @@ globalThis.fetch = async (url, init) => {
              json: async () => ({ ok: false, description: "boom" }) };
   }
   return { ok: true, status: 200,
-           json: async () => ({ ok: true, result: { url: "https://sleep.example.workers.dev/webhook/wh-secret-test" } }) };
+           json: async () => ({ ok: true, result: {
+             url: "https://sleep.example.workers.dev/webhook/wh-secret-test",
+             message_id: baleNextMessageId++ } }) };
 };
 
 function msgUpdate(updateId, text, extra = {}) {
@@ -302,4 +324,63 @@ test("scheduled does not re-arm webhook every minute", async () => {
   await worker.scheduled({}, env, {});
   assert.equal(
     baleCalls.filter((c) => c.url.endsWith("/setWebhook")).length, 1);
+});
+
+test("sleep message gets live status bubble; glass cancel clears it", async () => {
+  const env = makeEnv(); baleCalls = []; baleNextMessageId = 8999;
+  const sent = [];
+  const r = await handleWebhookUpdate(env, msgUpdate(700, "کار طولانی"),
+    { smtp: async () => { sent.push(1); return "sent"; } });
+  assert.equal(r.queued, true);
+  assert.equal(r.status_message_id, 9000);
+  const bubble = baleCalls.find((c) => c.url.endsWith("/sendMessage"));
+  assert.match(bubble.body.text, /پیامت رسید/);
+  assert.equal(bubble.body.reply_markup.inline_keyboard[0][0].callback_data,
+    "__cancel__");
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/sendChatAction")));
+  // Redelivery: no second bubble.
+  baleCalls = [];
+  const dup = await handleWebhookUpdate(env, msgUpdate(700, "کار طولانی"),
+    { smtp: async () => "sent" });
+  assert.equal(dup.status_message_id, 9000);
+  assert.equal(baleCalls.filter((c) => c.url.endsWith("/sendMessage")).length, 0);
+  // Glass cancel: row acked, bubble deleted, nothing queued.
+  baleCalls = [];
+  const cancel = await handleWebhookUpdate(env, {
+    update_id: 701,
+    callback_query: { id: "cb1", data: "__cancel__",
+      from: { id: OWNER },
+      message: { message_id: 9000, chat: { id: OWNER } } },
+  }, { smtp: async () => "sent" });
+  assert.equal(cancel.cancelled, 1);
+  assert.equal(env.DB.queue[0].done, 1);
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/deleteMessage")
+    && c.body.message_id === 9000));
+});
+
+test("tokens in sleep shows last recorded usage with age", async () => {
+  const env = makeEnv(); baleCalls = [];
+  const now = Math.floor(Date.now() / 1000);
+  // No record yet: honest, no fabricated number.
+  await handleWebhookUpdate(env, msgUpdate(800, "🪙 مصرف توکن ها"),
+    { smtp: noSmtp });
+  assert.match(baleCalls.at(-1).body.text, /عدد ثبت‌شده‌ای/);
+  // Heartbeat syncs the last-seen figure; older ts must not overwrite.
+  await worker.fetch(req("/heartbeat", { method: "POST",
+    body: { unanswered_claimed: 0,
+            last_usage: { text: "🪙 مصرف میوز\nمصرف هفتگی رایگان: 12٪",
+                          ts: now - 600 } },
+    secret: "q-secret-test" }), env, {});
+  await worker.fetch(req("/heartbeat", { method: "POST",
+    body: { unanswered_claimed: 0,
+            last_usage: { text: "قدیمی", ts: now - 7200 } },
+    secret: "q-secret-test" }), env, {});
+  env.DB.meta.set("last_poll", String(now - 3600)); // asleep again
+  baleCalls = [];
+  const r = await handleWebhookUpdate(env, msgUpdate(801, "/tokens"),
+    { smtp: noSmtp });
+  assert.equal(r.local_command, "/tokens");
+  assert.match(baleCalls.at(-1).body.text, /12٪/);
+  assert.match(baleCalls.at(-1).body.text, /آخرین عدد ثبت‌شده/);
+  assert.match(baleCalls.at(-1).body.text, /10 دقیقه پیش ثبت شده/);
 });

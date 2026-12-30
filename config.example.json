@@ -57,7 +57,9 @@
     "sleep_secrets_file": "secrets.local.json",
     "sleep_wake_enabled": false,
     "sleep_worker_url": "",
-    "thinking_text": "⏳ دارم فکر می‌کنم…",
+    "thinking_text": "⏳ پیامت رسید، دارم جواب می‌دم…",
+    "thinking_auto_update_seconds": 60,
+    "usage_refresh_seconds": 900,
     "typing_indicator": true,
     "voice_reply_to_voice": true
 }

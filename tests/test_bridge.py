@@ -747,6 +747,104 @@ check("sweep removes orphan, keeps live bubble",
       and "rid-orphan" not in dt2._thinking
       and any(m == "deleteMessage" for m, _ in sent))
 
+# --- live status bubble: worker edits, auto-refresh, cancel, adoption -------
+from bridge.status import write_status
+ds = fresh_daemon("d-status")
+ds.queue.put_request({"id": "rid-status", "chat_id": 111, "text": "x"})
+sent.clear()
+ds.send_thinking("rid-status", 111)
+check("status bubble has glass cancel, no reply keyboard",
+      ds._thinking["rid-status"]["text"].startswith("⏳ پیامت رسید"))
+write_status(ds.queue, "rid-status", "⏳ دارم کد را بررسی می‌کنم…")
+check("worker status file consumed + bubble edited in place",
+      ds.process_status_updates() == 1
+      and not ds.queue.status_path("rid-status").exists()
+      and any(m == "editMessageText"
+              and "بررسی می‌کنم" in p["text"]
+              and p["reply_markup"]["inline_keyboard"][0][0]
+              ["callback_data"] == "__cancel__" for m, p in sent))
+sent.clear()
+check("same status refreshes without pointless edit",
+      ds.update_status("rid-status", "⏳ دارم کد را بررسی می‌کنم…")
+      and not any(m == "editMessageText" for m, _ in sent))
+created = ds._thinking["rid-status"]["created_at"]
+sent.clear()
+check("stale custom status auto-refresh keeps stage + elapsed",
+      ds.refresh_stale_status(now=created + 180) == 1
+      and any(m == "editMessageText" and "بررسی می‌کنم" in p["text"]
+              and "3 دقیقه" in p["text"] for m, p in sent))
+# adoption: sleep worker bubble reused, no second send
+sent.clear()
+ds.handle_update({"update_id": 777, "message": {
+    "chat": {"id": 111}, "from": {"id": 111}, "message_id": 50,
+    "text": "سلام خواب"}}, status_message_id=555)
+adopted = [v for v in ds._thinking.values()
+           if v.get("message_id") == 555]
+check("sleep status bubble adopted, not resent",
+      len(adopted) == 1
+      and not any(m == "sendMessage" and "پیامت رسید" in p.get("text", "")
+                  for m, p in sent))
+# glass cancel: pending work cancelled locally, bubble deleted
+sent.clear()
+ds.handle_callback({"id": "cb-cancel", "data": "__cancel__",
+                    "from": {"id": 111},
+                    "message": {"message_id": 555, "chat": {"id": 111}}})
+check("glass cancel cancels pending + deletes bubble, queues nothing",
+      len(ds.queue.pending_requests()) == 0
+      and any(m == "deleteMessage" for m, _ in sent))
+
+# legacy minimal bubble (older daemon): auto-refresh must not freeze
+dl = fresh_daemon("d-status-legacy")
+dl.queue.put_request({"id": "rid-legacy", "chat_id": 111, "text": "x"})
+import time as _time
+dl._thinking["rid-legacy"] = {"chat_id": 111, "message_id": 42,
+                              "created_at": _time.time() - 600}
+sent.clear()
+check("legacy minimal bubble auto-refreshes with elapsed",
+      dl.refresh_stale_status() == 1
+      and any(m == "editMessageText" and "هنوز دارم کار می‌کنم" in p["text"]
+              and "10 دقیقه" in p["text"] for m, p in sent)
+      and dl._thinking["rid-legacy"]["base_text"])
+
+# edit failure: plain retry, then delete+resend (never frozen, logged)
+class EditFailClient(MockClient):
+    def call(self, method, payload=None, timeout=35, multipart=None, retries=None):
+        sent.append((method, payload))
+        if method == "editMessageText":
+            return {"ok": False, "description": "message to edit not found"}
+        return {"ok": True, "result": {"message_id": 99}}
+df = fresh_daemon("d-status-fallback", client=EditFailClient())
+df.queue.put_request({"id": "rid-fb", "chat_id": 111, "text": "x"})
+df._thinking["rid-fb"] = {"chat_id": 111, "message_id": 42,
+                          "created_at": _time.time() - 600,
+                          "updated_at": _time.time() - 600,
+                          "base_text": "⏳ دارم فکر می‌کنم…",
+                          "text": "⏳ دارم فکر می‌کنم…", "custom": False}
+sent.clear()
+check("status edit failure falls back to delete+resend",
+      df.refresh_stale_status() == 1
+      and [m for m, _ in sent].count("editMessageText") == 2
+      and any(m == "deleteMessage" for m, _ in sent)
+      and any(m == "sendMessage" and "هنوز دارم کار می‌کنم" in p["text"]
+              for m, p in sent)
+      and df._thinking["rid-fb"]["message_id"] == 7)
+
+# last-seen usage: recorded, persisted, payload has no stale age line
+du = fresh_daemon("d-usage-last")
+du.record_usage({"ts": 1700000000, "weekly_used_pct": 12.0})
+payload = du.last_usage_payload()
+check("last usage recorded + payload for sleep worker",
+      payload["ts"] == 1700000000 and "12٪" in payload["text"]
+      and "آخرین ثبت" not in payload["text"]
+      and load_json(TMP / "d-usage-last" / "usage_last.json")
+      ["weekly_used_pct"] == 12.0)
+from bridge.daemon import usage_reply as _usage_reply
+check("last usage reply wording with age",
+      "آخرین ثبت: 10 دقیقه پیش" in _usage_reply(
+          {"ts": 1000, "weekly_used_pct": 12.0}, last=True, now=1600)
+      and "عدد زنده نیست" in _usage_reply(
+          {"ts": 1000, "weekly_used_pct": 12.0}, last=True, now=1600))
+
 # --- setup id discovery: only private /start, no replies ----------------------
 from bridge.setup_id import extract_start_id, find_id
 check("setup id accepts private start",

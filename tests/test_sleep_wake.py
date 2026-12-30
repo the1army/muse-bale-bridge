@@ -126,6 +126,9 @@ check("bearer header sent",
       calls[-1][2]["Authorization"].startswith("Bearer "))
 check("heartbeat body carries claimed count",
       calls[-1][3] == {"unanswered_claimed": 2})
+client.heartbeat(0, last_usage={"text": "🪙 12٪", "ts": 1700000000})
+check("heartbeat body carries last usage",
+      calls[-1][3]["last_usage"] == {"text": "🪙 12٪", "ts": 1700000000})
 
 handled = []
 drained = DrainedIds(cfg.queue_path)

@@ -449,10 +449,11 @@ try:
     wait_tokens(db)
 finally:
     daemon_module.fetch_usage = orig_fetch_usage
-check("tokens failure reply exact, not queued",
+check("tokens failure shows last recorded, not queued",
       queued(db) == [] and len(sent) == 1
-      and sent[0][1]["text"] == ("🪙 مصرف میوز\nالان نتوانستم مقدار مصرف "
-                                 "را بخوانم؛ مدل بیدار نشد.")
+      and "مصرف هفتگی رایگان: 2٪" in sent[0][1]["text"]
+      and "آخرین ثبت" in sent[0][1]["text"]
+      and "عدد زنده نیست" in sent[0][1]["text"]
       and sent[0][1]["reply_markup"] == REPLY_BUTTONS)
 fetch_calls = []
 fetch_gate = threading.Event()

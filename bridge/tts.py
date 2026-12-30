@@ -54,7 +54,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 VOICE_KINDS = ("voice", "audio")
-MAX_TTS_CHARS = 1500  # longer replies stay text (links/code don't speak well)
+MAX_TTS_CHARS = 600  # spoken cap; longer replies get intro + full text
 
 
 @dataclass

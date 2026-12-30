@@ -21,6 +21,9 @@
 #   --skip-tests    skip the offline test suite
 #   --systemd       install + enable a systemd --user service (Linux)
 #   --start         start the daemon now (background, daemon.log)
+#   --voice         enable voice replies (local models; never downloads)
+#   --no-voice      voice replies off; voice messages get text replies
+#   --find-id       discover your numeric id via your own bot's /start
 #   -h, --help      this text
 set -euo pipefail
 umask 077
@@ -33,6 +36,8 @@ FORCE=0
 SKIP_TESTS=0
 USE_SYSTEMD=0
 START=0
+VOICE=""
+FIND_ID=0
 
 usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -47,6 +52,9 @@ while [ $# -gt 0 ]; do
     --skip-tests) SKIP_TESTS=1; shift ;;
     --systemd) USE_SYSTEMD=1; shift ;;
     --start) START=1; shift ;;
+    --voice) VOICE=1; shift ;;
+    --no-voice) VOICE=0; shift ;;
+    --find-id) FIND_ID=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown flag: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -116,13 +124,45 @@ fi
 cd "$TARGET_DIR"
 
 # --- who may talk to the bot -------------------------------------------------
+# No third-party identification bot: the setup helper polls YOUR bot,
+# reads only a private /start, prints the sender id locally, queues
+# nothing and answers nobody.
+if [ -z "$USER_ID" ] && [ "$FIND_ID" = 1 ]; then
+  USER_ID="$(python3 -m bridge.setup_id --timeout 300 | sed -n 's/^ID=//p' | tail -n 1)"
+  [ -n "$USER_ID" ] || die "id discovery failed; re-run and send /start to your bot"
+fi
 if [ -z "$USER_ID" ]; then
   if [ -t 0 ]; then
-    printf 'Your numeric Bale user id: '
+    say "Your numeric Bale user id is needed (not your username)."
+    say "Press Enter to discover it safely with your own bot (/start),"
+    printf 'or type the numeric id: '
     read -r USER_ID
+    if [ -z "$USER_ID" ]; then
+      USER_ID="$(python3 -m bridge.setup_id --timeout 300 | sed -n 's/^ID=//p' | tail -n 1)"
+      [ -n "$USER_ID" ] || die "id discovery failed; re-run and send /start to your bot"
+    fi
   else
-    die "no user id: pass --user-id <id> or set BRIDGE_USER_ID"
+    die "no user id: pass --user-id <id>, --find-id, or set BRIDGE_USER_ID"
   fi
+fi
+
+# --- voice replies: explicit choice, never downloads anything ----------------
+if [ -z "$VOICE" ]; then
+  if [ -t 0 ]; then
+    printf 'Enable voice replies? Needs local voice models (nothing is downloaded now). [y/N] '
+    read -r VOICE_ANSWER
+    case "$VOICE_ANSWER" in y|Y|yes|YES) VOICE=1 ;; *) VOICE=0 ;; esac
+  else
+    VOICE=0
+  fi
+fi
+if [ "$VOICE" = 1 ]; then
+  say "voice replies ON (local only). Checking for a local voice backend..."
+  python3 -m bridge.tts --check || true
+  say "If no backend is installed yet, voice messages get honest text"
+  say "replies until you install local models yourself (see README)."
+else
+  say "voice replies OFF: voice messages will get text replies."
 fi
 case "$USER_ID" in
   ''|*[!0-9]*) die "user id must be a positive integer, got: $USER_ID" ;;
@@ -148,12 +188,13 @@ else
     say "backed up old config.json"
   fi
   # Token/user id go through the environment, not argv (visible in ps).
-  BRIDGE_INSTALL_USER_ID="$USER_ID" BRIDGE_INSTALL_TOKEN="$TOKEN" python3 - <<'PY'
+  BRIDGE_INSTALL_USER_ID="$USER_ID" BRIDGE_INSTALL_TOKEN="$TOKEN" BRIDGE_INSTALL_VOICE="$VOICE" python3 - <<'PY'
 import json, os
 from pathlib import Path
 example = Path("config.example.json")
 cfg = json.loads(example.read_text(encoding="utf-8")) if example.exists() else {}
 cfg["allowed_user_ids"] = [int(os.environ["BRIDGE_INSTALL_USER_ID"])]
+cfg["voice_reply_to_voice"] = os.environ.get("BRIDGE_INSTALL_VOICE") == "1"
 token = os.environ.get("BRIDGE_INSTALL_TOKEN") or ""
 if token:
     cfg["bot_token"] = token

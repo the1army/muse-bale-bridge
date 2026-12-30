@@ -4,6 +4,9 @@
         123456789
     ],
     "attachment_root": "outbox",
+    "batch_max_chars": 20000,
+    "batch_max_messages": 20,
+    "batch_quiet_seconds": 4,
     "bot_commands": [
         {
             "command": "start",
@@ -37,8 +40,9 @@
     "bot_token": "hsurr:custom.bale-bridge",
     "callback_ack_text": "",
     "claim_lease_seconds": 300,
-    "history_char_cap": 600,
-    "history_limit": 4,
+    "history_char_cap": 6000,
+    "history_limit": 10,
+    "max_claim_attempts": 3,
     "max_download_mb": 20,
     "max_upload_mb": 20,
     "max_workers": 2,

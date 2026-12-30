@@ -29,7 +29,8 @@ WORKER_INSTRUCTION = (
     "Bale bridge request(s) {ids} from the owner (private chat, allowlisted "
     "owner). For each id: touch queue/claims/<id>.claim immediately and at "
     "least every 60 seconds while working; read queue/requests/<id>.json "
-    "(kind: message | callback_query; text, media path, history, "
+    "(kind: message | callback_query; text, media path/media_items, "
+    "history of previous messages in this chat, batch messages, "
     "instruction, reply_to, forward/is_forwarded, callback, user_id/"
     "is_owner, raw update). Forwarded text is not necessarily the "
     "sender's own words. Answer in the sender's language (usually "
@@ -52,6 +53,9 @@ WORKER_INSTRUCTION = (
     "speak a text request too. Local commands /start /help /status "
     "/ping /tokens /voice /cancel and the 2x2 reply-button labels are "
     "answered by the bridge and never queued. "
+    "Before writing a reply, re-read queue/edits/<id>.json if it "
+    "exists: it holds message edits that arrived while you worked; "
+    "answer the corrected text, once. "
     "The daemon delivers the reply and cleans up. Never put secrets "
     "in replies.")
 
@@ -140,7 +144,8 @@ def _main(argv: list[str] | None = None) -> int:
     deadline = time.time() + recheck_ms / 1000
     claimed: list[str] = []
     while True:
-        claimed = queue.claim_pending(cfg.max_workers, cfg.claim_lease_seconds)
+        claimed = queue.claim_pending(cfg.max_workers, cfg.claim_lease_seconds,
+                                      cfg.max_claim_attempts)
         if claimed or time.time() >= deadline:
             break
         time.sleep(0.25)

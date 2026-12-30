@@ -53,8 +53,12 @@ class Config:
     rich_rtl: bool = False
     thinking_text: str = "⏳ دارم فکر می‌کنم…"
     typing_indicator: bool = True
-    history_limit: int = 4
-    history_char_cap: int = 600
+    history_limit: int = 10
+    history_char_cap: int = 6000
+    batch_quiet_seconds: int = 4
+    batch_max_messages: int = 20
+    batch_max_chars: int = 20000
+    max_claim_attempts: int = 3
     max_download_mb: int = 20
     max_upload_mb: int = 20
     max_workers: int = 2
@@ -166,6 +170,10 @@ def validate(cfg: Config) -> Config:
         errs.append("thinking_text must be a string of <=500 chars "
                     "(empty disables the placeholder)")
     for key, lo, hi in (("history_limit", 0, 100), ("history_char_cap", 0, 100000),
+                        ("batch_quiet_seconds", 0, 60),
+                        ("batch_max_messages", 1, 100),
+                        ("batch_max_chars", 100, 200000),
+                        ("max_claim_attempts", 1, 20),
                         ("max_download_mb", 1, 100), ("max_upload_mb", 1, 200),
                         ("max_workers", 1, 32), ("claim_lease_seconds", 60, 86400),
                         ("poll_timeout_seconds", 0, 50)):

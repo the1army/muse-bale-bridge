@@ -1,9 +1,7 @@
 # Muse Bale bridge v2 — notes
 
-Private bridge between the owner and their Muse on Bale,
-built on an MIT-licensed upstream bridge (see `LICENSE`). This is
-the live bridge. The previous bridge and the upstream clones were
-deleted on 2026-12-30; this is the only copy.
+Private bridge between the owner and their Muse on Bale
+(see `LICENSE` for the MIT licence).
 
 ## Architecture (awake-only)
 
@@ -29,7 +27,7 @@ Bale ◀──sendMessage/sendFile── daemon
 - Local commands answered by the daemon, never queued:
   `/start` `/help` `/status` `/ping` `/tokens` `/voice` `/cancel`.
   Forwarded commands are queued as normal forwarded messages.
-- Persistent 2x2 reply keyboard from the previous bridge
+- Persistent 2x2 reply keyboard
   (🏓 پینگ / 📊 وضعیت / 🪙 مصرف توکن ها / 🛑 لغو) rides local command
   replies and final delivered replies, so it stays in the client.
   Button labels map locally to `/ping` `/status` `/tokens` `/cancel`
@@ -43,11 +41,29 @@ Bale ◀──sendMessage/sendFile── daemon
   usage; concurrent presses share one fetch and one reply per chat.
 - While a request is pending: typing indicator refreshed every 4s
   (Bale typing lasts ~6s) plus a thinking placeholder message
-  (`thinking_text`, Persian by default) deleted on delivery.
-- No Cloudflare/webhook/email sleep-wake in this project: while Muse
-  sleeps, messages stay in Bale (last 2000 updates, 24h) and are
-  answered on wake. Sleep-wake (Cloudflare Worker + wake email) is
-  planned only after Muse Mail activates.
+  (`thinking_text`, Persian by default) deleted on delivery. The
+  placeholder mapping persists in `thinking.json` (atomic, 0600);
+  a startup sweep removes orphan bubbles and turns parked requests'
+  bubbles into a clear failure reason. Live bubbles are kept.
+- Consecutive messages batch after a short quiet window
+  (`batch_quiet_seconds`, default 4; caps 20 messages / 20000 chars)
+  into one request/one reply; media order and captions are kept in
+  `media_items` (`media` stays the first item). Local commands and
+  cancel stay immediate; cancel also discards a buffered batch.
+- Conversation history is local only (`history.jsonl` next to the
+  queue): the previous messages of the same user/chat (default max
+  10 messages / 6000 chars) ride each request as `history`.
+  Forwarded text and local commands are never recorded.
+- Worker failure recovery: each claim is a persisted attempt
+  (`_claim_attempts`); after `max_claim_attempts` (default 3) the
+  request is parked in `queue/failed` with a reason, tombstoned so a
+  late reply never sends, and the queue moves on.
+- Edited messages: queued text is replaced in place; an edit during
+  execution is recorded in `queue/edits/<id>.json` for the worker to
+  re-read before replying; edits after the answer are ignored.
+- Awake-only: while Muse sleeps, messages stay in Bale (last 2000
+  updates, 24h) and are answered on wake. There is no sleep-wake
+  path and no external service is used for one.
 
 ## Bale differences handled
 
@@ -64,7 +80,7 @@ Bale ◀──sendMessage/sendFile── daemon
   token/surrogate shapes is preserved.
 - `getUpdates`: only `offset`/`limit`/`timeout` (no
   `allowed_updates`). Update types handled: `message`,
-  `edited_message` (logged, no retrigger), `callback_query`;
+  `edited_message` (applied as above), `callback_query`;
   `pre_checkout_query` logged/ignored. No `message_reaction`.
 - No reactions: inbound reaction-shaped updates are ignored;
   a reply JSON carrying a legacy `"reaction"` field is inert —
@@ -107,7 +123,8 @@ Bale ◀──sendMessage/sendFile── daemon
   (`BRIDGE_TTS_BACKEND=muse`) and never auto-selected. With no local
   backend installed, synthesis fails honestly and the daemon sends
   the text reply instead — the user always gets an answer.
-- To enable real Persian voices (not done here; no downloads made):
+- To enable real Persian voices (opt-in; the installer asks and
+  never downloads anything):
   install the models into `.tts/fa/ava` (tiny-ava-v2.onnx/.json,
   CC BY 4.0 Mehdi Allahyari / OncillaAI — keep attribution) and
   `.tts/fa/voca` (tiny-voca-persian.pt + code, Apache-2.0 lineage),
@@ -128,7 +145,7 @@ Bale ◀──sendMessage/sendFile── daemon
 
 ## Configuration
 
-Runtime instance: copy this project to `~/workspace/bale-bridge-v2`,
+Runtime instance: copy this project to `<install-dir>`,
 then create `config.json` there (mode 0600), e.g.:
 
 ```json
@@ -146,14 +163,14 @@ then create `config.json` there (mode 0600), e.g.:
 
 `load_config` works with the marker and no env token; relative
 `queue_dir`/`attachment_root` resolve from the config file's
-directory. `bash install.sh --dir ~/workspace/bale-bridge-v2
+directory. `bash install.sh --dir <install-dir>
 --user-id <YOUR_BALE_USER_ID>` also writes this config (marker by default)
 plus queue/outbox dirs and runs the offline tests.
 
 ## Running
 
 ```sh
-cd ~/workspace/bale-bridge-v2
+cd <install-dir>
 python3 run_daemon.py            # foreground; or let the hook revive it
 python3 -m bridge.health         # daemon/queue status (--json)
 python3 -m bridge.status_panel   # local-only panel, 127.0.0.1:8765
@@ -173,7 +190,7 @@ Muse hook wrapper the main agent should register (poll ~5s):
 #!/usr/bin/env bash
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
-cd "$HOME/workspace/bale-bridge-v2"
+cd "<install-dir>"
 out="$(python3 -m bridge.hook)"
 if [ "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("wake") is True)')" = "True" ]; then
   wake "bale queue" "$out"
@@ -190,11 +207,11 @@ no reaction field, attachments only under `outbox/`). After a
 successful reply write, the worker summary should just say it
 replied in Bale — do not repeat the reply in the main chat.
 
-## Proactive sends (weather cron shim)
+## Proactive sends (scheduled-send shim)
 
 ```sh
-cd ~/workspace/bale-bridge-v2
-python3 scripts/send-bale.py text <YOUR_BALE_USER_ID> --for weather-YYYY-MM-DD '<text>'
+cd <install-dir>
+python3 scripts/send-bale.py text <YOUR_BALE_USER_ID> --for daily-YYYY-MM-DD '<text>'
 python3 scripts/send-bale.py file <YOUR_BALE_USER_ID> --for <key> outbox/<file> [caption]
 ```
 
@@ -202,8 +219,7 @@ Exactly-once per `--for` key (reserved under lock before sending,
 persisted in `state/send-bale-replied.json`; duplicates refused with
 exit 3, definitive Bale rejections release the key). Plain text is
 Markdown-neutralised; files must live under `outbox/`; only
-allowlisted private chats. Point the daily Tehran weather cron at
-this path.
+allowlisted private chats. Scheduled jobs can point at this path.
 
 ## Tests (offline, mocks only)
 
@@ -229,7 +245,7 @@ or unsupported buttons.
 ## Restart
 
 Restart: stop the daemon, wait for the long poll to end (up to ~25s),
-then start `run_daemon.py` again from `~/workspace/bale-bridge-v2`.
+then start `run_daemon.py` again from `<install-dir>`.
 Never run two pollers on one bot token (Bale 409 conflicts). Messages
 sent while the daemon is down stay in Bale (24h) and are picked up on
 the next poll from the saved offset.
@@ -249,6 +265,6 @@ the next poll from the saved offset.
 
 Semantic versioning, published as GitHub Releases (not a changelog in
 the repo): breaking change → major, new feature → minor, bug fix →
-patch. Current version: 1.0.1 (`bridge/__init__.py: __version__`).
+patch. Current version: 1.1.0 (`bridge/__init__.py: __version__`).
 Every update bumps the version by its importance and gets a release
 with Persian notes.

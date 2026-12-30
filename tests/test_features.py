@@ -265,7 +265,7 @@ class MockClient:
 def make_daemon(name, **over):
     cfg = Config(allowed_user_ids=[OWNER], bot_token=TOKEN, base_dir=TMP,
                  queue_dir=f"./{name}", attachment_root="outbox",
-                 thinking_text="", **over)
+                 thinking_text="", batch_quiet_seconds=0, **over)
     return Daemon(cfg, client=MockClient())
 
 
@@ -548,7 +548,7 @@ check("voice reply carries reply keyboard",
 dm = Daemon(Config(allowed_user_ids=[OWNER, GUEST], multi_user=True,
                    allowed_chat_ids=[-100], bot_token=TOKEN, base_dir=TMP,
                    queue_dir="./q3", attachment_root="outbox",
-                   thinking_text=""), client=MockClient())
+                   thinking_text="", batch_quiet_seconds=0), client=MockClient())
 dm.handle_message({"chat": {"id": GUEST, "type": "private"},
                    "from": {"id": GUEST, "username": "guest"},
                    "message_id": 1, "text": "hi from guest"})

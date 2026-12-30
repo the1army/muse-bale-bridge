@@ -60,10 +60,10 @@ class FakeClient:
 shim.BaleClient = FakeClient
 
 check("shim text sends", shim.main(
-    ["text", "111", "--for", "weather-2026-12-30", "هوای تهران"]) == 0
-    and ("text", 111, "هوای تهران") in sent)
+    ["text", "111", "--for", "daily-2026-01-01", "گزارش روزانه"]) == 0
+    and ("text", 111, "گزارش روزانه") in sent)
 check("shim duplicate refused, nothing resent", shim.main(
-    ["text", "111", "--for", "weather-2026-12-30", "دوباره"]) == 3
+    ["text", "111", "--for", "daily-2026-01-01", "دوباره"]) == 3
     and [s for s in sent if s[0] == "text"].__len__() == 1)
 check("shim non-allowlisted chat refused", shim.main(
     ["text", "999", "--for", "x1", "spam"]) == 2)
@@ -76,7 +76,7 @@ check("shim missing --for refused",
       shim.main(["text", "111", "hi"]) == 2)
 state = json.loads((TMP / "state" / "send-bale-replied.json").read_text())
 check("shim replied keys persisted",
-      state["weather-2026-12-30"]["status"] == "sent"
+      state["daily-2026-01-01"]["status"] == "sent"
       and state["file-1"]["message_id"] == 43)
 
 # --for inside message text is literal; duplicate flag refused

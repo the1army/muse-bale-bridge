@@ -17,6 +17,7 @@ Reliability rules:
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import signal
@@ -49,6 +50,19 @@ EXT_BY_KIND = {"photo": ".jpg", "voice": ".ogg", "audio": ".mp3",
 ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
                    "pre_checkout_query"]  # informational only, never sent
 MAX_DELIVERY_ATTEMPTS = 8
+VOICE_TEXT_CAP = 600  # spoken replies stay short; longer gets an intro
+
+
+def voice_intro(text: str) -> str:
+    """Short spoken intro for a long reply (full text follows)."""
+    clean = " ".join((text or "").split())
+    cut = clean[:300]
+    for sep in ("。", ". ", "؟ ", "! ", "؛ ", "، "):
+        idx = cut.rfind(sep)
+        if idx > 80:
+            cut = cut[:idx + 1]
+            break
+    return cut.rstrip() + " ادامه‌ش رو متنی می‌فرستم."
 # Persistent 2x2 reply keyboard from the previous Bale bridge. Bale's
 # ReplyKeyboardMarkup documents only the "keyboard" field. Pressing a
 # button sends its label as an ordinary text message, so handle_message
@@ -200,7 +214,18 @@ class Daemon:
         self.client = client or BaleClient(
             cfg.bot_token, log=self.log,
             max_upload_bytes=cfg.max_upload_mb * 1024 * 1024)
-        self._thinking: dict[str, dict] = {}   # rid -> {chat_id, message_id}
+        # Thinking placeholders persist across restarts (thinking.json,
+        # atomic 0600) so an orphan bubble is swept, never left hanging.
+        self._thinking_path = self.base / "thinking.json"
+        self._thinking_lock = threading.Lock()
+        loaded = load_json(self._thinking_path, {})
+        self._thinking: dict[str, dict] = loaded if isinstance(loaded, dict) else {}
+        # Conversation history, local only (history.jsonl next to queue/).
+        self._history_path = cfg.queue_path.parent / "history.jsonl"
+        self._history_lock = threading.Lock()
+        # Consecutive-message batching buffers, keyed by (chat, user).
+        self._batch_lock = threading.Lock()
+        self._batches: dict[tuple, dict] = {}
         # Bounded pool: media downloads/transcription never spawn
         # unbounded threads, however many voice/photo updates arrive.
         self._media_pool = ThreadPoolExecutor(max_workers=2,
@@ -291,23 +316,168 @@ class Daemon:
         return p, None
 
     # -- thinking / typing ---------------------------------------------------
+    def _save_thinking(self) -> None:
+        try:
+            atomic_write(self._thinking_path, self._thinking)
+        except OSError:
+            pass
+
     def send_thinking(self, rid: str, chat_id: int, thread=None) -> None:
         if self.cfg.typing_indicator:
             self.client.send_chat_action(chat_id, "typing", thread)
         if self.cfg.thinking_text:
+            with self._thinking_lock:
+                if rid in self._thinking:
+                    return  # batch: one bubble per request
             # No reply keyboard here: deleting a keyboard-bearing
             # placeholder can drop the persistent 2x2 in Bale clients.
             r = self.client.send_message(chat_id, self.cfg.thinking_text,
                                          thread=thread)
             if r.get("ok"):
-                self._thinking[rid] = {
-                    "chat_id": chat_id,
-                    "message_id": (r.get("result") or {}).get("message_id")}
+                with self._thinking_lock:
+                    self._thinking[rid] = {
+                        "chat_id": chat_id,
+                        "message_id": (r.get("result") or {}).get("message_id"),
+                        "created_at": time.time()}
+                    self._save_thinking()
 
     def clear_thinking(self, rid: str) -> None:
-        info = self._thinking.pop(rid, None)
+        with self._thinking_lock:
+            info = self._thinking.pop(rid, None)
+            if info is not None:
+                self._save_thinking()
         if info and info.get("message_id"):
-            self.client.call("deleteMessage", info, timeout=10, retries=0)
+            self.client.call("deleteMessage",
+                             {"chat_id": info["chat_id"],
+                              "message_id": info["message_id"]},
+                             timeout=10, retries=0)
+
+    def fail_thinking(self, rid: str, text: str) -> None:
+        """Turn the thinking bubble into a clear failure reason."""
+        with self._thinking_lock:
+            info = self._thinking.pop(rid, None)
+            if info is not None:
+                self._save_thinking()
+        if info and info.get("message_id"):
+            r = self.client.edit_message_text(info["chat_id"],
+                                              info["message_id"], text)
+            if not r.get("ok"):
+                self.client.call("deleteMessage",
+                                 {"chat_id": info["chat_id"],
+                                  "message_id": info["message_id"]},
+                                 timeout=10, retries=0)
+                self.send_text(info["chat_id"], text,
+                               reply_markup=REPLY_BUTTONS)
+
+    def sweep_thinking(self) -> int:
+        """Startup/periodic sweep: bubbles whose request is gone,
+        cancelled or parked are removed or turned into the reason;
+        bubbles for live requests are kept."""
+        n = 0
+        with self._thinking_lock:
+            rids = list(self._thinking)
+        for rid in rids:
+            if self.queue.request_path(rid).exists() \
+                    and not self.queue.is_cancelled(rid):
+                continue  # live request: never delete early
+            failed = load_json(self.queue.dir / "failed" / f"{rid}.json", {})
+            if isinstance(failed, dict) and failed.get("_parked_reason"):
+                self.fail_thinking(
+                    rid, "⚠️ این درخواست بعد از چند تلاش بی‌نتیجه کنار "
+                         "گذاشته شد؛ لطفاً دوباره بفرست.")
+            else:
+                self.clear_thinking(rid)
+            n += 1
+        return n
+
+    def sweep_parked(self) -> None:
+        """Notify once for requests parked by the claim-attempt cap."""
+        for path in sorted((self.queue.dir / "failed").glob("*.json")):
+            data = load_json(path, {})
+            if not isinstance(data, dict) \
+                    or data.get("_parked_reason") != "worker_attempts_exhausted" \
+                    or data.get("_park_notified"):
+                continue
+            self.fail_thinking(
+                path.stem, "⚠️ این درخواست بعد از چند تلاش بی‌نتیجه کنار "
+                           "گذاشته شد؛ لطفاً دوباره بفرست.")
+            data["_park_notified"] = True
+            try:
+                atomic_write(path, data)
+            except OSError:
+                pass
+            self.log(f"parked request notified {path.stem}")
+
+    # -- conversation history (local only) --------------------------------
+    def _history_entries(self) -> list[dict]:
+        try:
+            lines = self._history_path.read_text(
+                encoding="utf-8").splitlines()[-500:]
+        except OSError:
+            return []
+        out = []
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(e, dict):
+                out.append(e)
+        return out
+
+    def history_for(self, chat_id, user_id) -> list[dict]:
+        """Previous messages of the SAME user/chat, newest last,
+        capped by count and total chars. Forwarded text and local
+        commands are never recorded, so they never appear here."""
+        if self.cfg.history_limit <= 0 or self.cfg.history_char_cap <= 0:
+            return []
+        entries = [e for e in self._history_entries()
+                   if e.get("chat_id") == chat_id
+                   and e.get("user_id") == user_id and e.get("text")]
+        entries = entries[-self.cfg.history_limit:]
+        total, kept = 0, []
+        for e in reversed(entries):
+            t = str(e["text"])
+            if total + len(t) > self.cfg.history_char_cap:
+                t = t[:max(0, self.cfg.history_char_cap - total)]
+                if not t:
+                    break
+            kept.append({"role": e.get("role", "user"), "text": t,
+                         "message_id": e.get("message_id"),
+                         "created_at": e.get("created_at")})
+            total += len(t)
+            if total >= self.cfg.history_char_cap:
+                break
+        return list(reversed(kept))
+
+    def record_history(self, chat_id, user_id, role: str, text: str,
+                       message_id=None) -> None:
+        text = (text or "").strip()
+        if not text or self.cfg.history_limit <= 0:
+            return
+        entry = {"chat_id": chat_id, "user_id": user_id, "role": role,
+                 "text": text[:4000], "message_id": message_id,
+                 "created_at": now_iso()}
+        with self._history_lock:
+            try:
+                self._history_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(self._history_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(
+                        entry, ensure_ascii=False) + "\n")
+                # Keep the file bounded.
+                lines = self._history_path.read_text(
+                    encoding="utf-8").splitlines()
+                if len(lines) > 1000:
+                    tmp = self._history_path.with_name(".history.tmp")
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write("\n".join(lines[-500:]) + "\n")
+                    os.replace(tmp, self._history_path)
+            except OSError:
+                pass
 
     def _typing_loop(self) -> None:
         """Refresh typing every 4s for chats with pending requests.
@@ -350,7 +520,7 @@ class Daemon:
         if upd.get("message"):
             self.handle_message(upd["message"])
         elif upd.get("edited_message"):
-            self.log("ignored edited message (edits do not retrigger)")
+            self.handle_edited_message(upd["edited_message"])
         elif upd.get("callback_query"):
             self.handle_callback(upd["callback_query"])
         elif upd.get("pre_checkout_query"):
@@ -452,13 +622,25 @@ class Daemon:
                    if text.startswith("/") and not forwarded else "")
         if cmd in ("/cancel", "/start", "/help", "/voice", "/ping",
                    "/status", "/tokens"):
-            # Local command: a failed reply send must NOT be acked
-            # silently — raise so the poll loop redelivers the update
-            # (poison-acked after 3 failures like any handler error).
+            # Local commands stay immediate. A pending batch is flushed
+            # first (order preserved), except /cancel which discards it.
+            if cmd == "/cancel":
+                self._cancelled_batch = self._discard_batch(chat_id, user_id)
+            else:
+                self.flush_batch(chat_id, user_id)
+            # A failed reply send must NOT be acked silently — raise so
+            # the poll loop redelivers the update (poison-acked after
+            # 3 failures like any handler error).
             if not self._handle_command(cmd, msg, chat_id, user_id, thread):
                 raise RuntimeError(f"local command {cmd} reply send failed")
             return
-        rid = self._deterministic_rid()
+        if self.cfg.batch_quiet_seconds > 0:
+            self._buffer_message(msg)
+            return
+        self._queue_single(msg)
+
+    def _queue_single(self, msg, rid=None) -> None:
+        rid = rid or self._deterministic_rid()
         has_media = any(k in msg for k in MEDIA_KINDS)
         if has_media:
             # Durable placeholder first (offset acked only after this),
@@ -469,6 +651,156 @@ class Daemon:
             return
         self._queue_request(msg, rid, None)
 
+    # -- consecutive-message batching --------------------------------------
+    def _buffer_message(self, msg: dict) -> None:
+        """Hold messages for a short quiet window so a burst becomes
+        ONE request and ONE reply. Caps flush early; media order and
+        captions are preserved in the merged request."""
+        chat_id = (msg.get("chat") or {}).get("id")
+        user_id = (msg.get("from") or {}).get("id")
+        key = (chat_id, user_id)
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        with self._batch_lock:
+            batch = self._batches.get(key)
+            if batch is not None and (
+                    len(batch["messages"]) >= self.cfg.batch_max_messages
+                    or batch["chars"] + len(text) > self.cfg.batch_max_chars):
+                # Cap reached: flush the old batch, start a new one.
+                old = self._batches.pop(key)
+                timer = old.pop("timer", None)
+                if timer:
+                    timer.cancel()
+                threading.Thread(target=self._flush_batch_data,
+                                 args=(old,), daemon=True).start()
+                batch = None
+            if batch is None:
+                batch = {"rid": self._deterministic_rid(),
+                         "messages": [], "chars": 0, "timer": None,
+                         "chat_id": chat_id, "user_id": user_id}
+                self._batches[key] = batch
+                # One thinking bubble for the whole burst, right away.
+                self.send_thinking(batch["rid"], chat_id,
+                                   msg.get("message_thread_id"))
+            batch["messages"].append(msg)
+            batch["chars"] += len(text)
+            if batch["timer"]:
+                batch["timer"].cancel()
+            timer = threading.Timer(self.cfg.batch_quiet_seconds,
+                                    self.flush_batch, args=key)
+            timer.daemon = True
+            batch["timer"] = timer
+            timer.start()
+
+    def _discard_batch(self, chat_id, user_id) -> int:
+        with self._batch_lock:
+            batch = self._batches.pop((chat_id, user_id), None)
+        if not batch:
+            return 0
+        if batch.get("timer"):
+            batch["timer"].cancel()
+        self.queue.add_cancelled([batch["rid"]])
+        self.clear_thinking(batch["rid"])
+        return 1
+
+    def flush_batch(self, chat_id, user_id) -> bool:
+        with self._batch_lock:
+            batch = self._batches.pop((chat_id, user_id), None)
+        if not batch:
+            return False
+        if batch.get("timer"):
+            batch["timer"].cancel()
+        self._flush_batch_data(batch)
+        return True
+
+    def _flush_batch_data(self, batch: dict) -> None:
+        msgs = batch["messages"]
+        if len(msgs) == 1:
+            self._queue_single(msgs[0], rid=batch["rid"])
+            return
+        first = msgs[0]
+        has_media = any(any(k in m for k in MEDIA_KINDS) for m in msgs)
+        extra = {"batch": True,
+                 "message_ids": [m.get("message_id") for m in msgs],
+                 "messages": [{"message_id": m.get("message_id"),
+                               "text": (m.get("text") or m.get("caption")
+                                        or "").strip(),
+                               "input_kinds": [k for k in MEDIA_KINDS
+                                               if k in m]}
+                              for m in msgs],
+                 "raw_messages": msgs}
+        if has_media:
+            extra["media_pending"] = True
+            if self._queue_request(first, batch["rid"],
+                                   {"kind": "pending", "downloading": True},
+                                   extra=extra):
+                self._media_pool.submit(self._fill_media, first,
+                                        batch["rid"])
+        else:
+            self._queue_request(first, batch["rid"], None, extra=extra)
+
+    # -- edited messages -----------------------------------------------------
+    def handle_edited_message(self, msg: dict) -> None:
+        """Bale has no reactions, so an edit gets no reaction ack; the
+        thinking bubble stays the receipt signal. Queued request: text
+        replaced in place. Claimed request: correction recorded in
+        queue/edits/<rid>.json for the worker to re-read before
+        replying. Already answered: ignored, no duplicate reply."""
+        chat_id = (msg.get("chat") or {}).get("id")
+        user_id = (msg.get("from") or {}).get("id")
+        if not self._chat_gate(user_id, chat_id):
+            return
+        mid = msg.get("message_id")
+        new_text = (msg.get("text") or msg.get("caption") or "").strip()
+        # Still in the batch buffer?
+        with self._batch_lock:
+            batch = self._batches.get((chat_id, user_id))
+            if batch:
+                for m in batch["messages"]:
+                    if m.get("message_id") == mid:
+                        if "text" in m or not any(k in m for k in MEDIA_KINDS):
+                            m["text"] = new_text
+                        else:
+                            m["caption"] = new_text
+                        self.log(f"edited buffered message {mid}")
+                        return
+        for path in self.queue.pending_requests():
+            req = load_json(path, {})
+            if not isinstance(req, dict):
+                continue
+            ids = req.get("message_ids") or [req.get("message_id")]
+            if mid not in ids or req.get("chat_id") != chat_id \
+                    or req.get("user_id") != user_id:
+                continue
+            rid = path.stem
+            claim = self.queue.dir / "claims" / f"{rid}.claim"
+            claimed = claim.exists() and \
+                time.time() - claim.stat().st_mtime <= \
+                self.cfg.claim_lease_seconds
+            edits = req.get("edits") or []
+            edits.append({"message_id": mid, "text": new_text,
+                          "edited_at": now_iso()})
+            req["edits"] = edits
+            if not claimed:
+                # Replace the queued text (batch: rebuild joined text).
+                if req.get("messages"):
+                    for entry in req["messages"]:
+                        if entry.get("message_id") == mid:
+                            entry["text"] = new_text
+                    req["text"] = "\n".join(
+                        e["text"] for e in req["messages"] if e.get("text"))
+                else:
+                    req["text"] = new_text
+                atomic_write(path, req)
+                self.log(f"edited queued message {mid} in {rid}")
+            else:
+                req["edited_text"] = new_text
+                atomic_write(path, req)
+                atomic_write(self.queue.dir / "edits" / f"{rid}.json",
+                             {"request_id": rid, "edits": edits})
+                self.log(f"edit recorded for claimed {rid} message {mid}")
+            return
+        self.log(f"ignored edit of answered/unknown message {mid}")
+
     def _handle_command(self, cmd, msg, chat_id, user_id, thread) -> bool:
         """Local commands; returns False when the reply send failed."""
         if cmd == "/cancel":
@@ -476,6 +808,9 @@ class Daemon:
             # requests (multi-user chats: no cancelling each other).
             scope = None if self.cfg.is_owner(user_id) else user_id
             rids = self.queue.cancel_all(chat_id, user_id=scope)
+            if getattr(self, "_cancelled_batch", 0):
+                rids = rids + ["batch"] * self._cancelled_batch
+                self._cancelled_batch = 0
             for rid in rids:
                 self.clear_thinking(rid)
             return bool(self.send_text(
@@ -623,7 +958,9 @@ class Daemon:
         req = {"id": rid, "kind": kind, "chat_id": chat_id, "user_id": user_id,
                "is_owner": self.cfg.is_owner(user_id),
                "message_id": message_id, "message_thread_id": thread,
-               "text": text or "", "history": [], "instruction": "",
+               "text": text or "",
+               "history": self.history_for(chat_id, user_id),
+               "instruction": "",
                "media": None, "input_kinds": [kind], "raw": raw,
                "created_at": now_iso(), **(extra or {})}
         self.queue.put_request(req)
@@ -640,8 +977,21 @@ class Daemon:
         sender = msg.get("from") or {}
         reply_ctx = extract_reply_context(msg)
         forward_ctx = extract_forward_context(msg)
-        kinds = [k for k in MEDIA_KINDS + ("location", "contact", "poll", "dice")
-                 if k in msg]
+        extra = dict(extra or {})
+        raw_messages = extra.get("raw_messages") or [msg]
+        kinds = []
+        for m in raw_messages:
+            for k in MEDIA_KINDS + ("location", "contact", "poll", "dice"):
+                if k in m and k not in kinds:
+                    kinds.append(k)
+        if extra.get("batch"):
+            batch_text = "\n".join(
+                (m.get("text") or m.get("caption") or "").strip()
+                for m in raw_messages
+                if (m.get("text") or m.get("caption") or "").strip())
+        else:
+            batch_text = (msg.get("text") or msg.get("caption") or "").strip()
+        history = self.history_for(chat.get("id"), sender.get("id"))
         req = {"id": rid, "kind": "message", "chat_id": chat.get("id"),
                "chat_type": chat.get("type"),
                "user_id": sender.get("id"),
@@ -650,8 +1000,8 @@ class Daemon:
                "is_owner": self.cfg.is_owner(sender.get("id")),
                "message_id": msg.get("message_id"),
                "message_thread_id": msg.get("message_thread_id"),
-               "text": (msg.get("text") or msg.get("caption") or "").strip(),
-               "history": [],
+               "text": batch_text,
+               "history": history,
                "instruction": context_instruction(forward_ctx, reply_ctx),
                "media": media,
                "reply_to": reply_ctx, "forward": forward_ctx,
@@ -661,8 +1011,17 @@ class Daemon:
                "media_group_id": msg.get("media_group_id"),
                "location": msg.get("location"), "contact": msg.get("contact"),
                "poll": msg.get("poll"), "raw": msg,
-               "created_at": now_iso(), **(extra or {})}
+               "created_at": now_iso(), **extra}
         self.queue.put_request(req)
+        # Record AFTER taking the history snapshot, so the current
+        # message is not its own context. Forwarded text is someone
+        # else's words and is never recorded.
+        for m in raw_messages:
+            if extract_forward_context(m) is None:
+                self.record_history(
+                    chat.get("id"), sender.get("id"), "user",
+                    (m.get("text") or m.get("caption") or "").strip(),
+                    m.get("message_id"))
         self.send_thinking(rid, chat.get("id"), msg.get("message_thread_id"))
         self.log(f"queued {rid} chat={chat.get('id')}")
         return True
@@ -706,6 +1065,25 @@ class Daemon:
             return
         req["media"] = media
         req["media_pending"] = False
+        # Batch: download every media message in order; media_items
+        # keeps all of them, media stays the first for compatibility.
+        raw_messages = req.get("raw_messages") or []
+        if len(raw_messages) > 1:
+            items = []
+            for idx, m in enumerate(raw_messages):
+                if not any(k in m for k in MEDIA_KINDS):
+                    continue
+                try:
+                    item = self.download_media(m, f"{rid}-{idx}")
+                except Exception as e:
+                    item = {"kind": "media",
+                            "error": f"download failed: {type(e).__name__}"}
+                item["message_id"] = m.get("message_id")
+                item["caption"] = (m.get("caption") or "").strip()
+                items.append(item)
+            req["media_items"] = items
+            if items:
+                req["media"] = items[0]
         # Transcribe voice/audio before the request becomes claimable.
         # External API transcription stays explicit-opt-in only:
         # enrich_request's auto backend never picks the API backend.
@@ -828,6 +1206,11 @@ class Daemon:
             return
         path.unlink(missing_ok=True)
         if is_reply:
+            if data.get("text") and req.get("user_id") is not None:
+                self.record_history(chat_id, req.get("user_id"),
+                                    "assistant", data["text"])
+            (self.queue.dir / "edits" / f"{rid}.json").unlink(
+                missing_ok=True)
             self.queue.request_path(rid).unlink(missing_ok=True)
             self.queue.release_claim(rid)
             self.clear_thinking(rid)
@@ -937,7 +1320,15 @@ class Daemon:
                                         self.cfg.voice_reply_to_voice) \
                 and not any(a.get("type") == "voice"
                             for a in attachments if isinstance(a, dict)):
-            if self._deliver_voice(chat_id, text, thread, req, markup):
+            if len(text) > VOICE_TEXT_CAP:
+                # Long reply: short spoken intro, then the full text.
+                intro = voice_intro(text)
+                if self._deliver_voice(chat_id, intro, thread, req, None):
+                    state["sent_voice"] = True
+                    persist()
+                send_reply_text()
+                markup = None
+            elif self._deliver_voice(chat_id, text, thread, req, markup):
                 state["sent_voice"] = True
                 persist()
                 markup = None  # consumed by the voice message
@@ -1022,6 +1413,7 @@ class Daemon:
         # just each file (pending_* scans race deletions).
         while not self._stop.wait(0.5):
             try:
+                self.sweep_parked()
                 for path in self.queue.pending_replies():
                     try:
                         self.deliver_file(path, is_reply=True)
@@ -1100,6 +1492,8 @@ class Daemon:
             self.queue.save_state(offset, list(seen_deque))
             self.log(f"new state, backlog skipped offset={offset}")
 
+        self.sweep_thinking()
+        self.sweep_parked()
         self._resume_media()
         threading.Thread(target=self._reply_loop, daemon=True).start()
         threading.Thread(target=self._typing_loop, daemon=True).start()

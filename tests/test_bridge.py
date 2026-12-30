@@ -183,7 +183,8 @@ class MockClient:
 
 
 dcfg = Config(allowed_user_ids=[111], bot_token=SURROGATE, rich_rtl=True,
-              base_dir=TMP, queue_dir="./queue2", attachment_root="outbox")
+              base_dir=TMP, queue_dir="./queue2", attachment_root="outbox",
+              batch_quiet_seconds=0)
 daemon = Daemon(dcfg, client=MockClient())
 daemon.handle_message({"chat": {"id": 111}, "from": {"id": 111},
                        "message_id": 1, "text": "سلام ایتاچی"})
@@ -402,7 +403,7 @@ check("orphan claim not active", q4.active_claims(300) == 1)
 def fresh_daemon(name, client=None):
     cfgx = Config(allowed_user_ids=[111], bot_token=TOKEN,
                   base_dir=TMP / name, queue_dir="./queue",
-                  attachment_root="outbox")
+                  attachment_root="outbox", batch_quiet_seconds=0)
     (TMP / name / "outbox").mkdir(parents=True, exist_ok=True)
     return Daemon(cfgx, client=client or MockClient())
 
@@ -642,5 +643,154 @@ except SystemExit:
     probe_raised = True
 check("offset probe failure exits loudly",
       probe_raised and d8.queue.load_state()["offset"] is None)
+
+# --- claim attempt cap: 3 attempts then park, queue freed -------------------
+qc = FileQueue(TMP / "q-cap")
+cap_rid = str(uuid.uuid4())
+qc.put_request({"id": cap_rid, "chat_id": 111, "text": "x"})
+cap_claim = qc.dir / "claims" / f"{cap_rid}.claim"
+for attempt in (1, 2, 3):
+    check(f"claim attempt {attempt} ok", qc.claim(cap_rid, 300, 3))
+    old = time.time() - 1000
+    os.utime(cap_claim, (old, old))  # worker died; lease expired
+check("4th claim parks instead", not qc.claim(cap_rid, 300, 3)
+      and not qc.request_path(cap_rid).exists()
+      and (qc.dir / "failed" / f"{cap_rid}.json").exists()
+      and qc.is_cancelled(cap_rid)
+      and load_json(qc.dir / "failed" / f"{cap_rid}.json")
+      ["_parked_reason"] == "worker_attempts_exhausted")
+
+# --- history: previous same-chat messages, caps, no forwards ----------------
+dh = fresh_daemon("d-history")
+dh.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                   "message_id": 1, "text": "پیام اول"})
+r1 = load_json(dh.queue.pending_requests()[0])
+check("first request history empty", r1["history"] == [])
+atomic_write(dh.queue.reply_path(r1["id"]), {"text": "جواب اول"})
+dh.deliver_file(dh.queue.reply_path(r1["id"]), is_reply=True)
+dh.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                   "message_id": 2, "text": "پیام دوم",
+                   "forward_from": {"id": 5}})
+# forwarded message queues but is not recorded; next own message sees both
+for p in dh.queue.pending_requests():
+    p.unlink()
+dh.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                   "message_id": 3, "text": "همان را ادامه بده"})
+r3 = load_json(dh.queue.pending_requests()[0])
+check("history has user+assistant, no forward",
+      [h["text"] for h in r3["history"]] == ["پیام اول", "جواب اول"]
+      and [h["role"] for h in r3["history"]] == ["user", "assistant"])
+dh.cfg.history_limit = 1
+check("history count cap", len(dh.history_for(111, 111)) == 1)
+dh.cfg.history_limit = 10
+dh.cfg.history_char_cap = 5
+check("history char cap",
+      sum(len(h["text"]) for h in dh.history_for(111, 111)) <= 5)
+
+# --- batching: burst becomes one request; cancel discards -------------------
+db = fresh_daemon("d-batch")
+db.cfg.batch_quiet_seconds = 60  # manual flush in test
+for i, t in enumerate(("یک", "دو", "سه"), start=1):
+    db.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                       "message_id": i, "text": t})
+check("batch buffered, nothing queued yet",
+      len(db.queue.pending_requests()) == 0)
+db.flush_batch(111, 111)
+breqs = db.queue.pending_requests()
+breq = load_json(breqs[0]) if breqs else {}
+check("batch merged into one request",
+      len(breqs) == 1 and breq.get("batch") is True
+      and breq.get("text") == "یک\nدو\nسه"
+      and breq.get("message_ids") == [1, 2, 3])
+db.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                   "message_id": 4, "text": "لغو شود"})
+db.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                   "message_id": 5, "text": "/cancel"})
+check("cancel discards buffered batch",
+      (111, 111) not in db._batches
+      and any("لغو شد" in str(p.get("text", "")) for _, p in sent))
+
+# --- edited messages ----------------------------------------------------------
+de = fresh_daemon("d-edit")
+de.handle_message({"chat": {"id": 111}, "from": {"id": 111},
+                   "message_id": 10, "text": "عدد ۵"})
+ereq_path = de.queue.pending_requests()[0]
+de.handle_edited_message({"chat": {"id": 111}, "from": {"id": 111},
+                          "message_id": 10, "text": "عدد ۶"})
+check("edit replaces queued text",
+      load_json(ereq_path)["text"] == "عدد ۶")
+erid = ereq_path.stem
+de.queue.claim(erid, 300, 3)
+de.handle_edited_message({"chat": {"id": 111}, "from": {"id": 111},
+                          "message_id": 10, "text": "عدد ۷"})
+check("edit while claimed recorded for worker",
+      load_json(de.queue.dir / "edits" / f"{erid}.json")
+      ["edits"][-1]["text"] == "عدد ۷"
+      and load_json(ereq_path)["edited_text"] == "عدد ۷")
+de.handle_edited_message({"chat": {"id": 111}, "from": {"id": 111},
+                          "message_id": 999, "text": "ناموجود"})
+check("edit of unknown message ignored, no new request",
+      len(de.queue.pending_requests()) == 1)
+
+# --- thinking bubble persistence + sweep --------------------------------------
+dt = fresh_daemon("d-thinking")
+dt.send_thinking("rid-live", 111)
+dt.queue.put_request({"id": "rid-live", "chat_id": 111, "text": "x"})
+dt.send_thinking("rid-orphan", 111)
+check("thinking persisted to disk",
+      "rid-orphan" in load_json(TMP / "d-thinking" / "thinking.json"))
+dt2 = fresh_daemon("d-thinking")  # simulated restart, same base dir
+sent.clear()
+swept = dt2.sweep_thinking()
+check("sweep removes orphan, keeps live bubble",
+      swept == 1 and "rid-live" in dt2._thinking
+      and "rid-orphan" not in dt2._thinking
+      and any(m == "deleteMessage" for m, _ in sent))
+
+# --- setup id discovery: only private /start, no replies ----------------------
+from bridge.setup_id import extract_start_id, find_id
+check("setup id accepts private start",
+      extract_start_id({"message": {"chat": {"id": 42},
+                                     "from": {"id": 42, "username": "u"},
+                                     "text": "/start"}}) == (42, "u"))
+check("setup id rejects group/other text",
+      extract_start_id({"message": {"chat": {"id": -1},
+                                     "from": {"id": 42},
+                                     "text": "/start"}}) is None
+      and extract_start_id({"message": {"chat": {"id": 42},
+                                         "from": {"id": 42},
+                                         "text": "سلام"}}) is None)
+
+
+class SetupClient:
+    def __init__(self):
+        self.calls = []
+        self.batches = [
+            {"ok": True, "result": [{"update_id": 5}]},
+            {"ok": True, "result": [
+                {"update_id": 6, "message": {"chat": {"id": 42},
+                                              "from": {"id": 42},
+                                              "text": "سلام"}},
+                {"update_id": 7, "message": {"chat": {"id": 42},
+                                              "from": {"id": 42},
+                                              "text": "/start"}}]}]
+
+    def call(self, method, payload=None, timeout=35, retries=None):
+        self.calls.append(method)
+        return self.batches.pop(0)
+
+
+sc = SetupClient()
+check("setup find_id confirms and never sends",
+      find_id(sc, timeout=30, confirm=lambda *_a: True) == 42
+      and set(sc.calls) == {"getUpdates"})
+
+# --- voice intro cap ------------------------------------------------------------
+from bridge.daemon import voice_intro, VOICE_TEXT_CAP
+from bridge.tts import MAX_TTS_CHARS
+check("voice cap 600 + short intro",
+      MAX_TTS_CHARS == 600 and VOICE_TEXT_CAP == 600
+      and len(voice_intro("جمله اول اینجاست. " * 100)) <= 340
+      and voice_intro("متن کوتاه").endswith("متنی می‌فرستم."))
 
 print(f"ALL PASS ({PASS} checks)")

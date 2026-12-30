@@ -9,6 +9,7 @@ Layout (compatible with v1 so the worker contract is unchanged):
   queue/media/               downloaded attachments
   state.json                 {offset, seen_update_ids} (next to queue/)
   cancelled.json             tombstones so late replies never send
+  queue/edits/<id>.json      message edits that arrived while claimed
 
 Every JSON write is atomic (tmp + fsync + rename, mode 0600): a crash or
 restart never leaves a torn file, and redelivered updates are deduped by
@@ -25,7 +26,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-SUBDIRS = ("requests", "replies", "claims", "outbound", "failed", "media")
+SUBDIRS = ("requests", "replies", "claims", "outbound", "failed", "media",
+           "edits")
 SEEN_CAP = 2000  # bounded dedupe memory
 
 
@@ -115,7 +117,35 @@ class FileQueue:
         return dest
 
     # -- claims / leases ---------------------------------------------------
-    def _claim_locked(self, rid: str, lease_seconds: int) -> bool:
+    def _record_attempt_locked(self, rid: str,
+                               max_attempts: int | None) -> bool:
+        """Persist one worker attempt in the request file. False when
+        the attempt cap is already reached: the request is parked in
+        failed/ with a reason, tombstoned so a late reply can never
+        send, and its claim released so the queue moves on."""
+        path = self.request_path(rid)
+        req = load_json(path)
+        if not isinstance(req, dict):
+            return False
+        attempts = req.get("_claim_attempts", 0)
+        if not isinstance(attempts, int) or isinstance(attempts, bool):
+            attempts = 0
+        if max_attempts is not None and attempts >= max_attempts:
+            req["_parked_reason"] = "worker_attempts_exhausted"
+            req["_parked_at"] = now_iso()
+            atomic_write(path, req)
+            self.park_failed(path)
+            self.release_claim(rid)
+            cur = self._cancelled()
+            if rid not in cur:
+                atomic_write(self.cancelled_path, (cur + [rid])[-1000:])
+            return False
+        req["_claim_attempts"] = attempts + 1
+        atomic_write(path, req)
+        return True
+
+    def _claim_locked(self, rid: str, lease_seconds: int,
+                      max_attempts: int | None = None) -> bool:
         """claim() body; caller must hold _locked()."""
         claim = self.dir / "claims" / f"{rid}.claim"
         if self.reply_path(rid).exists() \
@@ -124,6 +154,8 @@ class FileQueue:
         try:
             fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(fd)
+            if not self._record_attempt_locked(rid, max_attempts):
+                return False
             return True
         except FileExistsError:
             pass
@@ -135,18 +167,25 @@ class FileQueue:
             return False
         if age <= lease_seconds:
             return False
-        # Stale lease: take over by refreshing mtime under the lock.
+        # Stale lease: the previous worker died or stalled. Count the
+        # new attempt first (cap parks instead of looping forever),
+        # then take over by refreshing mtime under the lock.
+        if not self._record_attempt_locked(rid, max_attempts):
+            return False
         try:
             os.utime(claim, None)
         except OSError:
             return False
         return True
 
-    def claim(self, rid: str, lease_seconds: int) -> bool:
+    def claim(self, rid: str, lease_seconds: int,
+              max_attempts: int | None = None) -> bool:
         """Atomically claim a request. Succeeds if unclaimed, or the lease
-        expired AND no reply exists yet (stale-claim recovery)."""
+        expired AND no reply exists yet (stale-claim recovery). Each
+        successful claim is one persisted worker attempt; at the cap
+        the request is parked instead of claimed again."""
         with self._locked():
-            return self._claim_locked(rid, lease_seconds)
+            return self._claim_locked(rid, lease_seconds, max_attempts)
 
     def touch_claim(self, rid: str) -> None:
         try:
@@ -173,7 +212,8 @@ class FileQueue:
                 pass
         return n
 
-    def claim_pending(self, max_workers: int, lease_seconds: int) -> list[str]:
+    def claim_pending(self, max_workers: int, lease_seconds: int,
+                      max_attempts: int | None = None) -> list[str]:
         """Claim up to (max_workers - active) oldest pending requests.
         Requests still downloading media (media_pending) are skipped until
         ready, so the worker never sees a half-filled request. Slot
@@ -205,7 +245,7 @@ class FileQueue:
                 rid = path.stem
                 if rid in cancelled:
                     continue
-                if self._claim_locked(rid, lease_seconds):
+                if self._claim_locked(rid, lease_seconds, max_attempts):
                     claimed.append(rid)
         return claimed
 

@@ -10,6 +10,8 @@ Layout (compatible with v1 so the worker contract is unchanged):
   state.json                 {offset, seen_update_ids} (next to queue/)
   cancelled.json             tombstones so late replies never send
   queue/edits/<id>.json      message edits that arrived while claimed
+  queue/batches/<id>.json    buffered consecutive messages, persisted
+                             before the offset ack; flushed on recovery
 
 Every JSON write is atomic (tmp + fsync + rename, mode 0600): a crash or
 restart never leaves a torn file, and redelivered updates are deduped by
@@ -27,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SUBDIRS = ("requests", "replies", "claims", "outbound", "failed", "media",
-           "edits")
+           "edits", "batches")
 SEEN_CAP = 2000  # bounded dedupe memory
 
 

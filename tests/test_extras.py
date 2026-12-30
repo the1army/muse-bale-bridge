@@ -277,7 +277,9 @@ install_copy = TMP / "install-copy"
 shutil.copytree(ROOT, install_copy, ignore=shutil.ignore_patterns(
     ".git", "queue", "outbox", "config.json", "daemon.log", "daemon.pid",
     "daemon.instance.lock", "heartbeat", "state.json", "cancelled.json",
-    "__pycache__", "*.pyc", "muse-bale-bridge-v2.service.example"))
+    "__pycache__", "*.pyc", "muse-bale-bridge-v2.service.example",
+    ".venv-stt", "models", ".tts", "history.jsonl", "thinking.json",
+    "secrets.local.json", "IMPLEMENTATION-REPORT.fa.md"))
 env = dict(os.environ, BALE_BOT_TOKEN="123456789:" + "A" * 35)
 env.pop("BRIDGE_USER_ID", None)
 proc = subprocess.run(
@@ -304,6 +306,11 @@ proc2 = subprocess.run(
 cfg2 = json.loads(cfg_path.read_text())
 check("installer never overwrites config without --force",
       proc2.returncode == 0 and cfg2["allowed_user_ids"] == [111222333])
+check("installer warns explicit choices not applied over existing config",
+      "WARNING" in proc2.stdout and "NOT applied" in proc2.stdout)
+check("installer writes local service file, not the tracked example",
+      (install_copy / "muse-bale-bridge-v2.service.local").exists()
+      and not (install_copy / "muse-bale-bridge-v2.service.example").exists())
 
 proc3 = subprocess.run(["bash", "install.sh", "--help"],
                        cwd=install_copy, capture_output=True, text=True,
@@ -325,6 +332,24 @@ check("installer copies to fresh dir, vault marker token",
       and cfg4.get("bot_token") == "hsurr:custom.bale-bridge"
       and (fresh / "bridge" / "daemon.py").exists()
       and not (fresh / "queue" / "requests" / "abc.json").exists())
+
+# Private runtime data in the source must not ride along to a fresh dir.
+(install_copy / "history.jsonl").write_text("{}\n")
+(install_copy / "secrets.local.json").write_text("{}\n")
+(install_copy / "thinking.json").write_text("{}\n")
+fresh2 = TMP / "install-fresh2"
+proc5 = subprocess.run(
+    ["bash", str(install_copy / "install.sh"), "--dir", str(fresh2),
+     "--user-id", "556", "--no-token", "--skip-tests"],
+    cwd=TMP, env={k: v for k, v in env.items()
+                  if k != "BALE_BOT_TOKEN"},
+    capture_output=True, text=True, timeout=60)
+check("installer does not copy private data",
+      proc5.returncode == 0
+      and not (fresh2 / "history.jsonl").exists()
+      and not (fresh2 / "secrets.local.json").exists()
+      and not (fresh2 / "thinking.json").exists()
+      and not (fresh2 / "config.json.bak").exists())
 
 # --- regression: tts/transcribe/panel hardening ------------------------------
 from bridge import tts as tts_mod

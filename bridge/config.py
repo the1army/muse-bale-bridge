@@ -39,9 +39,12 @@ class Config:
     # Multi-user is opt-in: by default exactly ONE allowed user (the
     # owner) is accepted and a longer allowlist is a fatal config error,
     # so adding a second person can never happen by accident. With
-    # multi_user=true every allowed user may queue work, but only the
-    # owner gets /status and chat-wide /cancel; requests carry
-    # user_id/is_owner so the worker can tell people apart.
+    # multi_user=true every allowed user may queue work (awake path
+    # only), but only the owner gets /status and chat-wide /cancel;
+    # requests carry user_id/is_owner so the worker can tell people
+    # apart. The sleep wake-up path is single-owner by design (the
+    # worker knows one ALLOWED_USER_ID), so multi_user + sleep is a
+    # fatal config error rather than a silent mismatch.
     multi_user: bool = False
     owner_user_id: int | None = None  # default: first allowed_user_ids
     queue_reactions: bool = False    # deprecated/inert: Bale has no reactions
@@ -214,6 +217,11 @@ def validate(cfg: Config) -> Config:
             or ".." in Path(cfg.sleep_secrets_file).parts:
         errs.append("sleep_secrets_file must be a relative path inside "
                     "the bridge directory")
+    if cfg.sleep_wake_enabled and cfg.multi_user is True:
+        errs.append(
+            "sleep_wake_enabled cannot combine with multi_user: the "
+            "sleep worker serves exactly one owner (ALLOWED_USER_ID); "
+            "keep multi_user false, or turn the sleep path off")
     for key, lo, hi in (("sleep_heartbeat_seconds", 5, 60),
                         ("sleep_drain_seconds", 5, 300)):
         v = getattr(cfg, key)

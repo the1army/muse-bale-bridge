@@ -793,4 +793,58 @@ check("voice cap 600 + short intro",
       and len(voice_intro("جمله اول اینجاست. " * 100)) <= 340
       and voice_intro("متن کوتاه").endswith("متنی می‌فرستم."))
 
+# --- batch durability: crash inside the quiet window loses nothing ----------
+dc = fresh_daemon("d-batch-crash")
+dc.cfg.batch_quiet_seconds = 60
+dc.handle_update({"update_id": 501, "message": {"chat": {"id": 111},
+                  "from": {"id": 111}, "message_id": 1, "text": "اول"}})
+dc.handle_update({"update_id": 502, "message": {"chat": {"id": 111},
+                  "from": {"id": 111}, "message_id": 2, "text": "دوم"}})
+check("batch persisted on disk before offset ack",
+      len(list((dc.queue.dir / "batches").glob("*.json"))) == 1
+      and len(dc.queue.pending_requests()) == 0)
+# Simulate crash: abandon dc (timers never fire), new daemon recovers.
+for b in dc._batches.values():
+    if b.get("timer"):
+        b["timer"].cancel()
+dc2 = fresh_daemon("d-batch-crash")
+check("crash recovery flushes persisted batch",
+      dc2.recover_batches() == 1
+      and len(dc2.queue.pending_requests()) == 1
+      and load_json(dc2.queue.pending_requests()[0])["text"] == "اول\nدوم"
+      and not list((dc2.queue.dir / "batches").glob("*.json")))
+check("batch recovery is idempotent", dc2.recover_batches() == 0
+      and len(dc2.queue.pending_requests()) == 1)
+
+# --- attachment guard: sensitive names denied even inside outbox --------------
+da = fresh_daemon("d-attach-guard")
+for bad_name in ("secrets.local.json", ".env", "id_rsa", "key.pem",
+                 "my-secret.txt", "credentials.json", ".hidden"):
+    f = TMP / "d-attach-guard" / "outbox" / bad_name
+    f.write_text("x")
+    check(f"sensitive attachment blocked {bad_name}",
+          da.validate_attachment(str(f))[0] is None)
+
+# --- file_id attachments: bounded shape, count cap ---------------------------
+sent.clear()
+da._deliver_payload(111, {"attachments": [
+    {"type": "document", "file_id": "abc123"}]}, {})
+check("file_id resend allowed", any(m == "sendDocument" for m, _ in sent))
+for bad_att, label in (
+        ({"type": "document", "file_id": "has space"}, "file_id with space"),
+        ({"type": "bogus", "file_id": "abc"}, "file_id bad type")):
+    try:
+        da._deliver_payload(111, {"attachments": [bad_att]}, {})
+        _ok = False
+    except ValueError:
+        _ok = True
+    check(f"{label} blocked", _ok)
+try:
+    da._deliver_payload(111, {"attachments": [
+        {"type": "document", "file_id": f"f{i}"} for i in range(11)]}, {})
+    _ok = False
+except ValueError:
+    _ok = True
+check("attachment count capped at 10", _ok)
+
 print(f"ALL PASS ({PASS} checks)")

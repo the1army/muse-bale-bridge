@@ -80,6 +80,9 @@ class FakeDB {
         (r) => !(r.done && r.acked_at !== null && r.acked_at < a[0]));
       return done(before - this.queue.length);
     }
+    if (sql.startsWith("DELETE FROM local_commands WHERE update_id=?")) {
+      return done(this.local.delete(a[0]) ? 1 : 0);
+    }
     if (sql.startsWith("DELETE FROM local_commands")) return done(0);
     if (sql.startsWith("SELECT MAX(u) AS m FROM")) {
       const ids = [...this.queue.map((r) => r.update_id), ...this.local];
@@ -106,8 +109,13 @@ function makeEnv(overrides = {}) {
 }
 
 let baleCalls = [];
+let baleFailSend = false;
 globalThis.fetch = async (url, init) => {
   baleCalls.push({ url: String(url), body: JSON.parse(init.body || "{}") });
+  if (baleFailSend && String(url).endsWith("/sendMessage")) {
+    return { ok: false, status: 500,
+             json: async () => ({ ok: false, description: "boom" }) };
+  }
   return { ok: true, status: 200,
            json: async () => ({ ok: true, result: { url: "https://sleep.example.workers.dev/webhook/wh-secret-test" } }) };
 };
@@ -269,4 +277,29 @@ test("scheduled arms webhook only when asleep", async () => {
   assert.equal(arms.length, 1);
   assert.equal(arms[0].body.url,
     "https://sleep.example.workers.dev/webhook/wh-secret-test");
+});
+
+test("local command send failure un-marks handled; redelivery retries", async () => {
+  const env = makeEnv(); baleCalls = []; baleFailSend = true;
+  const r1 = await handleWebhookUpdate(env, msgUpdate(21, "/ping"), { smtp: noSmtp });
+  assert.equal(r1.send_failed, true);
+  assert.equal(env.DB.local.has(21), false);
+  baleFailSend = false;
+  const r2 = await handleWebhookUpdate(env, msgUpdate(21, "/ping"), { smtp: noSmtp });
+  assert.equal(r2.local_command, "/ping");
+  assert.equal(r2.duplicate, undefined);
+  assert.equal(env.DB.local.has(21), true);
+  const sends = baleCalls.filter((c) => c.url.endsWith("/sendMessage"));
+  assert.equal(sends.length, 2);
+});
+
+test("scheduled does not re-arm webhook every minute", async () => {
+  const env = makeEnv(); baleCalls = [];
+  const now = Math.floor(Date.now() / 1000);
+  env.DB.meta.set("last_poll", String(now - 3600));
+  await worker.scheduled({}, env, {});
+  await worker.scheduled({}, env, {});
+  await worker.scheduled({}, env, {});
+  assert.equal(
+    baleCalls.filter((c) => c.url.endsWith("/setWebhook")).length, 1);
 });

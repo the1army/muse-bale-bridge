@@ -23,7 +23,9 @@ Bale ◀──sendMessage/sendFile── daemon
   are ignored silently, even if a chat id is listed in
   `allowed_chat_ids` (kept only for config compatibility).
   Single-user by default; a second allowlisted user is a fatal
-  config error unless `multi_user: true` (still private chats only).
+  config error unless `multi_user: true` (still private chats only,
+  awake path only — combining multi_user with the sleep path is a
+  fatal config error, the sleep worker serves one owner).
 - Local commands answered by the daemon, never queued:
   `/start` `/help` `/status` `/ping` `/tokens` `/voice` `/cancel`.
   Forwarded commands are queued as normal forwarded messages.
@@ -48,7 +50,10 @@ Bale ◀──sendMessage/sendFile── daemon
 - Consecutive messages batch after a short quiet window
   (`batch_quiet_seconds`, default 4; caps 20 messages / 20000 chars)
   into one request/one reply; media order and captions are kept in
-  `media_items` (`media` stays the first item). Local commands and
+  `media_items` (`media` stays the first item). Batches are persisted
+  to `queue/batches/<rid>.json` on every append, before the offset /
+  sleep cloud ack moves, and flushed on startup recovery, so a crash
+  inside the quiet window loses nothing. Local commands and
   cancel stay immediate; cancel also discards a buffered batch.
 - Conversation history is local only (`history.jsonl` next to the
   queue): the previous messages of the same user/chat (default max
@@ -115,9 +120,12 @@ Bale ◀──sendMessage/sendFile── daemon
   A `forward_origin` field is still parsed if present.
 - No `video_note` media kind. Photo (largest variant), voice, audio,
   video, animation, document, sticker download to `queue/media/`.
-- Upload cap default lowered to 20 MB (`max_upload_mb`); attachments
-  only from `attachment_root` (`outbox/`), symlink escape and
-  config/log/queue files hard-denied.
+- Upload cap default lowered to 20 MB (`max_upload_mb`); disk
+  attachments only from `attachment_root` (`outbox/`), symlink escape
+  and sensitive files (config/secrets/keys/history/dotfiles)
+  hard-denied even inside outbox. `file_id` re-sends a file already
+  on Bale (no local read, Bale enforces its limits); type is
+  allowlisted and attachments are capped at 10 per reply.
 
 ## Voice (safe defaults)
 
@@ -234,12 +242,17 @@ python3 tests/test_bridge.py      # config/queue/client/daemon + Bale checks
 python3 tests/test_features.py    # buttons/forward/callback/private-only/voice
 python3 tests/test_extras.py      # transcribe/status panel/installer
 python3 tests/test_bale_shim.py   # send-bale shim + hook payload
+python3 tests/test_sleep_wake.py  # sleep sync client/drain/config
+node --test sleep-worker/tests/worker.test.mjs  # sleep worker
+# 293 Python checks + 13 worker tests at 1.3.0
 ```
 
 ## Security review
 
-External endpoints in code: `tapi.bale.ai` only, plus opt-in
-transcription API hosts (OpenAI/Groq, explicit backend + key only).
+External endpoints in code: `tapi.bale.ai` by default, plus opt-in
+transcription API hosts (OpenAI/Groq, explicit backend + key only)
+and, only when the sleep path is explicitly enabled, the owner's
+Cloudflare Worker and registration-email SMTP server.
 `install.sh` standalone mode clones
 `github.com/the1army/muse-bale-bridge` by default. No other
 network calls; status panel binds loopback only and leaks no queue
@@ -269,8 +282,8 @@ the next poll from the saved offset.
 
 ## Versioning
 
-Semantic versioning, published as GitHub Releases (not a changelog in
-the repo): breaking change → major, new feature → minor, bug fix →
-patch. Current version: 1.2.0 (`bridge/__init__.py: __version__`).
-Every update bumps the version by its importance and gets a release
-with Persian notes.
+Semantic versioning: breaking change → major, new feature → minor,
+bug fix → patch. Current version: 1.3.0
+(`bridge/__init__.py: __version__`). Every update bumps the version
+by its importance and gets Persian notes in CHANGELOG.md (and a
+GitHub Release when the maintainer publishes one).

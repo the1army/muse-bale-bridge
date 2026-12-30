@@ -3,6 +3,10 @@
 Reliability rules:
 - Offset is persisted only AFTER an update is durably handled (request
   file on disk / command answered); a crash redelivers, never loses.
+  Batched messages are persisted to queue/batches/ on every append,
+  before the offset moves, and recovered (flushed) on startup, so a
+  crash inside the quiet window cannot lose them either; the same
+  durability is what makes the sleep cloud ack safe.
 - Updates are deduped by update_id (persisted), so redelivery after a
   crash never double-answers.
 - A poison update is acked after 3 handling failures instead of wedging
@@ -312,8 +316,17 @@ class Daemon:
             return None, str(e)
         if root not in p.parents and p != root:
             return None, "outside attachment_root"
-        if p.name in ("config.json", "daemon.log", "state.json",
-                      "cancelled.json", "history.jsonl") or p.suffix == ".claim":
+        name = p.name.lower()
+        if (name in ("config.json", "daemon.log", "state.json",
+                     "cancelled.json", "history.jsonl", "thinking.json",
+                     "secrets.local.json", "voice_prefs.json",
+                     "sleep-drained.json")
+                or name.startswith((".env", "config.json.bak"))
+                or name.startswith(".")
+                or p.suffix.lower() in (".claim", ".pem", ".key", ".p12",
+                                        ".pfx")
+                or "secret" in name or "credential" in name
+                or name.startswith(("id_rsa", "id_ed25519"))):
             return None, "protected file"
         if not p.is_file():
             return None, "not a file"
@@ -658,6 +671,56 @@ class Daemon:
         self._queue_request(msg, rid, None)
 
     # -- consecutive-message batching --------------------------------------
+    @property
+    def _batch_dir(self) -> Path:
+        return self.queue.dir / "batches"
+
+    def _persist_batch(self, batch: dict) -> None:
+        """Durable batch file (atomic, 0600). Written on every append
+        BEFORE handle_message returns, i.e. before the poll offset /
+        sleep cloud ack can move past this update."""
+        self._batch_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write(self._batch_dir / f"{batch['rid']}.json", {
+            "rid": batch["rid"], "chat_id": batch["chat_id"],
+            "user_id": batch["user_id"], "chars": batch["chars"],
+            "messages": batch["messages"], "created_at": now_iso()})
+
+    def _drop_batch_file(self, rid: str) -> None:
+        try:
+            (self._batch_dir / f"{rid}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def recover_batches(self) -> int:
+        """Startup recovery: batches persisted before a crash/restart
+        inside the quiet window are flushed into the request queue
+        immediately (never lost, never double-queued: the request id
+        is the batch rid and queueing dedupes on it)."""
+        n = 0
+        if not self._batch_dir.is_dir():
+            return 0
+        for path in sorted(self._batch_dir.glob("*.json")):
+            data = load_json(path, {})
+            if not isinstance(data, dict) \
+                    or not isinstance(data.get("messages"), list) \
+                    or not data["messages"] \
+                    or not isinstance(data.get("rid"), str):
+                self.log(f"dropping malformed persisted batch {path.name}")
+                path.unlink(missing_ok=True)
+                continue
+            batch = {"rid": data["rid"], "messages": data["messages"],
+                     "chars": data.get("chars") or 0,
+                     "chat_id": data.get("chat_id"),
+                     "user_id": data.get("user_id"), "timer": None}
+            if self.queue.is_cancelled(batch["rid"]):
+                self._drop_batch_file(batch["rid"])
+                continue
+            self._flush_batch_data(batch)
+            n += 1
+        if n:
+            self.log(f"recovered {n} persisted batch(es) after restart")
+        return n
+
     def _buffer_message(self, msg: dict) -> None:
         """Hold messages for a short quiet window so a burst becomes
         ONE request and ONE reply. Caps flush early; media order and
@@ -689,6 +752,16 @@ class Daemon:
                                    msg.get("message_thread_id"))
             batch["messages"].append(msg)
             batch["chars"] += len(text)
+            try:
+                self._persist_batch(batch)
+            except Exception:
+                # Not durable -> do not ack: roll back so the poll
+                # loop / cloud drain redelivers this update cleanly.
+                batch["messages"].pop()
+                batch["chars"] -= len(text)
+                if not batch["messages"]:
+                    self._batches.pop(key, None)
+                raise
             if batch["timer"]:
                 batch["timer"].cancel()
             timer = threading.Timer(self.cfg.batch_quiet_seconds,
@@ -705,6 +778,7 @@ class Daemon:
         if batch.get("timer"):
             batch["timer"].cancel()
         self.queue.add_cancelled([batch["rid"]])
+        self._drop_batch_file(batch["rid"])
         self.clear_thinking(batch["rid"])
         return 1
 
@@ -722,6 +796,7 @@ class Daemon:
         msgs = batch["messages"]
         if len(msgs) == 1:
             self._queue_single(msgs[0], rid=batch["rid"])
+            self._drop_batch_file(batch["rid"])
             return
         first = msgs[0]
         has_media = any(any(k in m for k in MEDIA_KINDS) for m in msgs)
@@ -743,6 +818,9 @@ class Daemon:
                                         batch["rid"])
         else:
             self._queue_request(first, batch["rid"], None, extra=extra)
+        # Request file is durable (or deduped/cancelled): the batch
+        # file has done its job.
+        self._drop_batch_file(batch["rid"])
 
     # -- edited messages -----------------------------------------------------
     def handle_edited_message(self, msg: dict) -> None:
@@ -767,6 +845,7 @@ class Daemon:
                             m["text"] = new_text
                         else:
                             m["caption"] = new_text
+                        self._persist_batch(batch)
                         self.log(f"edited buffered message {mid}")
                         return
         for path in self.queue.pending_requests():
@@ -1260,6 +1339,8 @@ class Daemon:
                                     or isinstance(edit_id, bool)):
             raise ValueError("edit_message_id must be an integer")
         attachments = data.get("attachments") or []
+        if not isinstance(attachments, list) or len(attachments) > 10:
+            raise ValueError("attachments must be a list of at most 10")
         if data.get("file_path"):
             attachments = [{"type": data.get("type", "document"),
                             "file_path": data["file_path"]}] + list(attachments)
@@ -1285,6 +1366,18 @@ class Daemon:
             if not isinstance(att, dict):
                 raise ValueError("attachment must be an object")
             if att.get("file_id"):
+                # file_id re-sends a file already on Bale's servers:
+                # no local file is read, so outbox/size checks cannot
+                # apply (Bale enforces its own limits). Still bound
+                # the shape: known type, sane id, capped caption.
+                fid = att["file_id"]
+                if not isinstance(fid, str) or not 1 <= len(fid) <= 512 \
+                        or any(c.isspace() for c in fid):
+                    raise ValueError("attachment blocked: bad file_id")
+                if att.get("type", "document") not in (
+                        "photo", "voice", "video", "audio", "document",
+                        "animation", "sticker"):
+                    raise ValueError("attachment blocked: bad file_id type")
                 validated[i] = None
             else:
                 p, err = self.validate_attachment(
@@ -1537,6 +1630,7 @@ class Daemon:
             self.queue.save_state(offset, list(seen_deque))
             self.log(f"offset advanced past sleep-webhook updates: {offset}")
 
+        self.recover_batches()
         self.sweep_thinking()
         self.sweep_parked()
         self._resume_media()
@@ -1633,6 +1727,19 @@ class Daemon:
                 # Nothing ackable (e.g. only malformed updates): back
                 # off instead of busy-looping on the same batch.
                 self._stop.wait(5)
+        # Graceful stop: flush any buffered batch now instead of
+        # leaving it for startup recovery.
+        with self._batch_lock:
+            pending_batches = list(self._batches.values())
+            self._batches.clear()
+        for batch in pending_batches:
+            if batch.get("timer"):
+                batch["timer"].cancel()
+            try:
+                self._flush_batch_data(batch)
+            except Exception as e:
+                self.log(f"batch flush on stop failed (kept on disk): "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
         if self._sleep_thread is not None:
             self._sleep_thread.stop()
         self.log("daemon stopping (signal)")

@@ -43,6 +43,9 @@ START=0
 VOICE=""
 STT=""
 FIND_ID=0
+USER_ID_EXPLICIT=0
+VOICE_EXPLICIT=0
+NO_TOKEN_EXPLICIT=0
 
 usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -51,16 +54,16 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dir) need_value "$@"; TARGET_DIR="$2"; shift 2 ;;
     --repo) need_value "$@"; REPO_URL="$2"; shift 2 ;;
-    --user-id) need_value "$@"; USER_ID="$2"; shift 2 ;;
-    --no-token) NO_TOKEN=1; shift ;;
+    --user-id) need_value "$@"; USER_ID="$2"; USER_ID_EXPLICIT=1; shift 2 ;;
+    --no-token) NO_TOKEN=1; NO_TOKEN_EXPLICIT=1; shift ;;
     --force) FORCE=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     --systemd) USE_SYSTEMD=1; shift ;;
     --start) START=1; shift ;;
     --stt) STT=1; shift ;;
     --no-stt) STT=0; shift ;;
-    --voice) VOICE=1; [ -z "$STT" ] && STT=1; shift ;;
-    --no-voice) VOICE=0; shift ;;
+    --voice) VOICE=1; VOICE_EXPLICIT=1; [ -z "$STT" ] && STT=1; shift ;;
+    --no-voice) VOICE=0; VOICE_EXPLICIT=1; shift ;;
     --find-id) FIND_ID=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown flag: $1 (see --help)" >&2; exit 2 ;;
@@ -115,10 +118,17 @@ if [ "$SCRIPT_IS_REPO" = 1 ] && [ "$TARGET_DIR" != "$SCRIPT_DIR" ]; then
 import shutil, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+# Never copy private/runtime data into a fresh install: config, queue,
+# history, thinking state, secrets, models, venvs, local service file,
+# implementation reports or backups stay behind.
 ignore = shutil.ignore_patterns(
-    ".git", "queue", "outbox", "config.json", "daemon.log", "daemon.pid",
+    ".git", "queue", "outbox", "config.json", "config.json.bak.*",
+    "daemon.log", "daemon.pid",
     "daemon.instance.lock", "heartbeat", "state.json", "cancelled.json",
-    "secrets.local.json",
+    "history.jsonl", "thinking.json", "voice_prefs.json",
+    "secrets.local.json", "IMPLEMENTATION-REPORT.fa.md",
+    "muse-bale-bridge-v2.service.local", ".env", ".env.*",
+    ".tts", ".venv-stt", "models", "wrangler.toml", ".wrangler",
     "__pycache__", "*.pyc", "state")
 shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
 PY
@@ -235,6 +245,12 @@ if [ -L config.json ] && [ "$FORCE" = 1 ]; then
 fi
 if [ -f config.json ] && [ "$FORCE" = 0 ]; then
   say "config.json already exists -- keeping it (use --force to replace, with backup)"
+  # Never silently ignore explicit choices over an existing config.
+  if [ "$USER_ID_EXPLICIT" = 1 ] || [ "$VOICE_EXPLICIT" = 1 ] \
+     || [ "$NO_TOKEN_EXPLICIT" = 1 ] || [ -n "${BALE_BOT_TOKEN:-}" ]; then
+    say "WARNING: explicit --user-id/--voice/--no-voice/--no-token/token choices were NOT applied to the existing config.json."
+    say "WARNING: re-run with --force to apply them (old config is backed up first), or edit config.json yourself."
+  fi
 else
   if [ -f config.json ]; then
     cp config.json "config.json.bak.$(date +%Y%m%d%H%M%S)"
@@ -283,12 +299,14 @@ if [ "$SKIP_TESTS" = 0 ]; then
 fi
 
 # --- optional systemd user service -------------------------------------------
+# The generated unit carries this machine's paths, so it goes to a
+# gitignored .local file; the tracked .example is never overwritten.
 systemd_quote() {
   local v="${1//%/%%}"
   v="${v//\"/\\\"}"
   case "$v" in *[[:space:]]*) printf '"%s"' "$v" ;; *) printf '%s' "$v" ;; esac
 }
-cat > muse-bale-bridge-v2.service.example <<EOF
+cat > muse-bale-bridge-v2.service.local <<EOF
 [Unit]
 Description=muse-bale-bridge-v2 daemon
 After=network-online.target
@@ -305,7 +323,7 @@ EOF
 if [ "$USE_SYSTEMD" = 1 ]; then
   command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
   mkdir -p "$HOME/.config/systemd/user"
-  cp muse-bale-bridge-v2.service.example \
+  cp muse-bale-bridge-v2.service.local \
      "$HOME/.config/systemd/user/muse-bale-bridge-v2.service"
   systemctl --user daemon-reload
   systemctl --user enable --now muse-bale-bridge-v2.service

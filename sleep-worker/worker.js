@@ -323,6 +323,7 @@ export async function armWebhook(env) {
   const out = await bale(env, "setWebhook", { url });
   if (!out.ok) return "fail:" + safeErr(out.description, "setWebhook");
   await setMeta(env, "webhook_armed", "1");
+  await setMeta(env, "webhook_armed_at", nowSec());
   return "armed";
 }
 
@@ -374,15 +375,19 @@ async function handleLocalCommand(env, msg, cmd, now) {
     ).bind(now, chatId, Number(msg.message_id) || 0).run();
     const n = (res.meta && res.meta.changes) || 0;
     await deleteMeta(env, "wake_backoff_state").catch(() => {});
-    text = `🛑 ${n} پیام در صف ابری لغو شد.`;
+    // Sleep cancel can only reach the cloud queue: work already
+    // drained into the local queue before sleep is NOT cancelled
+    // here (the daemon is asleep); say so instead of implying all.
+    text = `🛑 ${n} پیام در صف ابری لغو شد. `
+      + "درخواست محلیِ قبل از خواب با این دستور لغو نمی‌شود.";
   } else if (cmd === "/voice") {
     text = "انتخاب صدا وقتی بیدارم انجام می‌شود؛ الان خوابم و مدل بیدار نشد.";
   } else { // /start /help
     text = "سلام! پیام بفرست؛ اگر خواب باشم با ایمیل بیدار می‌شم و همین‌جا جواب می‌دم.\n"
       + "دستورهای محلی: /ping /status /tokens /cancel";
   }
-  await bale(env, "sendMessage", { chat_id: chatId, text });
-  return text;
+  const sent = await bale(env, "sendMessage", { chat_id: chatId, text });
+  return sent && sent.ok ? text : null;
 }
 
 // --------------------------------------------------------------- webhook in
@@ -410,7 +415,18 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
       if (!(ins.meta && ins.meta.changes)) {
         return { ok: true, local_command: cmd, duplicate: true };
       }
-      await handleLocalCommand(env, upd.message, cmd, now);
+      const answered = await handleLocalCommand(env, upd.message, cmd, now);
+      if (!answered) {
+        // Send failed: un-mark handled so a Bale redelivery retries
+        // instead of the command being lost forever. (For /cancel
+        // the cloud rows are already acked; the retry just re-sends
+        // the confirmation text.)
+        await env.DB.prepare(
+          "DELETE FROM local_commands WHERE update_id=?"
+        ).bind(upd.update_id).run().catch(() => {});
+        return { ok: true, local_command: cmd, queued: false,
+                 wake: "none", send_failed: true };
+      }
       return { ok: true, local_command: cmd, queued: false, wake: "none" };
     }
   }
@@ -597,9 +613,23 @@ export default {
     const asleep = age === null || age >= LEASE_TTL;
     let arm = "awake-no-arm";
     if (asleep) {
-      // Arm-always while asleep: repairs drift and covers the case
-      // where the daemon died before ever heartbeating.
-      arm = await armWebhook(env);
+      // Arm once, not every minute: re-arming with setWebhook each
+      // cron tick races a just-waking daemon's heartbeat reclaim.
+      // Re-arm only when not armed, or hourly to repair drift.
+      const armed = (await getMeta(env, "webhook_armed")) === "1";
+      const armedAt = Number(await getMeta(env, "webhook_armed_at")) || 0;
+      if (!armed || now - armedAt >= 3600) {
+        // Re-check the heartbeat right before arming: a daemon that
+        // woke during this tick must win (polling, not webhook).
+        const ageNow = await heartbeatAge(env, nowSec());
+        if (ageNow !== null && ageNow < LEASE_TTL) {
+          arm = await disarmWebhook(env);
+        } else {
+          arm = await armWebhook(env);
+        }
+      } else {
+        arm = "already-armed";
+      }
     } else if ((await getMeta(env, "webhook_armed")) === "1") {
       arm = await disarmWebhook(env);
     }

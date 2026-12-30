@@ -37,8 +37,8 @@ TMP = Path(tempfile.mkdtemp(prefix="bale-sleep-test-"))
 
 
 def make_cfg(**kw):
-    cfg = Config(allowed_user_ids=[424242],
-                 bot_token="hsurr:custom.bale-bridge",
+    kw.setdefault("allowed_user_ids", [424242])
+    cfg = Config(bot_token="hsurr:custom.bale-bridge",
                  queue_dir="./queue", base_dir=TMP, **kw)
     return validate(cfg)
 
@@ -165,5 +165,58 @@ check("handler failure counted", result["failed"] == 1)
 check("handler failure not acked", result["acked"] == 0)
 check("failed update not marked drained",
       99 not in DrainedIds(cfg.queue_path))
+
+# -- multi-user + sleep is a fatal mismatch, not silent ----------------------
+try:
+    make_cfg(sleep_wake_enabled=True,
+             sleep_worker_url="https://sleep.example.workers.dev",
+             multi_user=True, allowed_user_ids=[424242, 515151])
+    check("multi_user + sleep rejected", False)
+except ConfigError:
+    check("multi_user + sleep rejected", True)
+
+# -- cloud ack only after durable local handling (batch file on disk) --------
+from bridge.daemon import Daemon  # noqa: E402
+
+class _MockClient:
+    def call(self, method, payload=None, timeout=35, retries=None):
+        return {"ok": True, "result": {"message_id": 1}}
+    def send_message(self, *a, **k):
+        return {"ok": True, "result": {"message_id": 1}}
+    def send_chat_action(self, *a, **k):
+        return {"ok": True}
+
+dcfg = Config(allowed_user_ids=[424242],
+              bot_token="hsurr:custom.bale-bridge",
+              base_dir=TMP / "drain-batch", queue_dir="./queue",
+              attachment_root="outbox", batch_quiet_seconds=60,
+              thinking_text="")
+(TMP / "drain-batch" / "outbox").mkdir(parents=True, exist_ok=True)
+daemon = Daemon(dcfg, client=_MockClient())
+ack_seen = []
+
+def drain_transport(method, url, headers, body):
+    if "/queue?after_id=0" in url:
+        return 200, json.dumps({"ok": True, "rows": [
+            {"id": 21, "update_id": 777, "ts": 1,
+             "update": {"update_id": 777, "message": {
+                 "message_id": 70, "text": "پیام خواب",
+                 "from": {"id": 424242}, "chat": {"id": 424242}}}}]}).encode()
+    if url.endswith("/queue/ack"):
+        # At ack time the batched message must already be durable.
+        ack_seen.append(len(list(
+            (daemon.queue.dir / "batches").glob("*.json"))))
+        return 200, json.dumps({"ok": True, "acked": 1}).encode()
+    return 200, json.dumps({"ok": True, "rows": []}).encode()
+
+result = drain_cloud_queue(
+    dcfg, daemon.handle_update,
+    client=SleepWorkerClient(cfg, transport=drain_transport),
+    drained=DrainedIds(daemon.queue.dir))
+check("sleep drain acks only after batch is durable",
+      result["acked"] == 1 and ack_seen == [1])
+for b in daemon._batches.values():
+    if b.get("timer"):
+        b["timer"].cancel()
 
 print(f"ALL PASS ({PASS} checks)")

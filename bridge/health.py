@@ -1,0 +1,63 @@
+"""Health/status CLI: python3 -m bridge.health [--json]
+
+Reports config validity (never the token), daemon pid/heartbeat age,
+and queue depths. Exit 0 = healthy, 1 = daemon down/stale, 2 = bad config.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from .config import ConfigError, load_config
+from .hook import daemon_alive
+from .queue import FileQueue
+
+
+def health() -> tuple[dict, int]:
+    try:
+        cfg = load_config()
+    except ConfigError as e:
+        return {"ok": False, "error": str(e)}, 2
+    base = cfg.base_dir
+    queue = FileQueue(cfg.queue_path)
+    hb = base / "heartbeat"
+    try:
+        hb_age = round(time.time() - hb.stat().st_mtime, 1)
+    except OSError:
+        hb_age = None
+    alive = daemon_alive(base)
+    info = {
+        "ok": bool(alive and hb_age is not None and hb_age < 90),
+        "daemon_alive": alive,
+        "heartbeat_age_seconds": hb_age,
+        "pending_requests": len(queue.pending_requests()),
+        "pending_replies": len(queue.pending_replies()),
+        "pending_outbound": len(queue.pending_outbound()),
+        "active_claims": queue.active_claims(cfg.claim_lease_seconds),
+        "failed_parked": len(list((queue.dir / "failed").glob("*.json"))),
+        "rich_rtl": cfg.rich_rtl,
+        "allowed_users": len(cfg.allowed_user_ids),
+    }
+    return info, 0 if info["ok"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="bridge.health", description="Bale bridge health/status")
+    parser.add_argument("--json", action="store_true",
+                        help="print JSON instead of key: value lines")
+    args = parser.parse_args(argv)
+    info, code = health()
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False))
+    else:
+        for k, v in info.items():
+            print(f"{k}: {v}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

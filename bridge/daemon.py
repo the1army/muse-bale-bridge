@@ -1,0 +1,1194 @@
+"""Bridge daemon: long-poll Bale, queue requests, deliver replies.
+
+Reliability rules:
+- Offset is persisted only AFTER an update is durably handled (request
+  file on disk / command answered); a crash redelivers, never loses.
+- Updates are deduped by update_id (persisted), so redelivery after a
+  crash never double-answers.
+- A poison update is acked after 3 handling failures instead of wedging
+  the queue forever.
+- Reply delivery tracks attempts in-file with backoff; poison replies are
+  parked in queue/failed, cancelled replies are suppressed, and nothing
+  is ever sent to a chat outside the allowlist.
+- While a request is pending, a typing indicator is refreshed; a
+  "thinking" placeholder message is edited away on delivery if sent.
+- Single instance via flock; graceful SIGTERM/SIGINT shutdown.
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from .config import Config, load_config
+from .bale import BaleClient, escape_bale_markdown, scrub
+from .interactions import (context_instruction,
+                           extract_forward_context, extract_reply_context,
+                           normalize_inline_keyboard, user_brief)
+from .queue import FileQueue, atomic_write, load_json, now_iso
+from .textutil import rtl_wrap, split_text, truncate_caption
+from .transcribe import enrich_request
+from .tts import VOICE_PRESETS, synthesize, wants_voice_reply
+from .voice_prefs import VoicePrefs
+
+MEDIA_KINDS = ("photo", "voice", "audio", "video", "animation",
+               "document", "sticker")  # Bale: no video_note field
+EXT_BY_KIND = {"photo": ".jpg", "voice": ".ogg", "audio": ".mp3",
+               "video": ".mp4", "animation": ".mp4",
+               "sticker": ".webp", "document": ""}
+# Bale getUpdates accepts ONLY offset/limit/timeout (no allowed_updates);
+# update types are message/edited_message/callback_query/pre_checkout_query.
+ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
+                   "pre_checkout_query"]  # informational only, never sent
+MAX_DELIVERY_ATTEMPTS = 8
+# Persistent 2x2 reply keyboard from the previous Bale bridge. Bale's
+# ReplyKeyboardMarkup documents only the "keyboard" field. Pressing a
+# button sends its label as an ordinary text message, so handle_message
+# maps those exact labels back to local commands and never queues them.
+REPLY_BUTTONS = {"keyboard": [[{"text": "🏓 پینگ"}, {"text": "📊 وضعیت"}],
+                              [{"text": "🪙 مصرف توکن ها"},
+                               {"text": "🛑 لغو"}]]}
+BUTTON_CMDS = {"🏓 پینگ": "/ping", "📊 وضعیت": "/status",
+               "🪙 مصرف توکن ها": "/tokens", "🪙 توکن‌ها": "/tokens",
+               "🛑 لغو": "/cancel"}
+
+_MONTHS_FA = {"Jan": "ژانویه", "Feb": "فوریه", "Mar": "مارس",
+              "Apr": "آوریل", "May": "مه", "Jun": "ژوئن", "Jul": "ژوئیه",
+              "Aug": "اوت", "Sep": "سپتامبر", "Oct": "اکتبر",
+              "Nov": "نوامبر", "Dec": "دسامبر"}
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬٪",
+                           "01234567890123456789.,%")
+
+
+def _usage_num(s) -> float:
+    return float(str(s).translate(_FA_DIGITS).replace(",", ""))
+
+
+def _remaining_billions(value: float, unit) -> float:
+    unit = (unit or "").strip().lower()
+    if unit == "亿":
+        return value / 10.0
+    if unit in ("十亿", "b", "billion", "billions", "میلیارد"):
+        return value
+    if unit in ("百万", "m", "million", "millions", "میلیون"):
+        return value / 1000.0
+    if unit in ("千", "k", "thousand", "thousands", "هزار"):
+        return value / 1000000.0
+    return value / 1000000000.0
+
+
+def parse_usage_text(text):
+    """Parse subscription-status output in English, Chinese or Persian.
+
+    Ported from the previous Bale bridge. It is line-aware so an
+    additional/extra-usage line is not mistaken for the weekly line,
+    and a remaining-token figure on a following line is still read.
+    Returns None when no weekly percentage can be found."""
+    raw = text or ""
+    norm = raw.translate(_FA_DIGITS)
+    snap = {"ts": int(time.time())}
+    lines = norm.splitlines()
+    extra_re = r"additional|extra|额外|اضافه|اعتبار"
+    for line in lines:
+        if re.search(extra_re, line, re.I):
+            continue
+        if (re.search(r"daily|روزانه|每日|每天", line, re.I)
+                and not re.search(r"weekly|هفتگی|每周", line, re.I)):
+            continue
+        m = re.search(
+            r"(?:weekly(?: usage)?|مصرف هفتگی|每周[^:：\n]*?|usage)"
+            r"\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%", line, re.I)
+        if m:
+            snap["weekly_used_pct"] = float(m.group(1))
+            break
+    m = re.search(r"resets\s+(\w{3})\s+(\d+)\s+at\s+"
+                  r"([0-9:]+\s*[AP]M)\s*(\S+)?", norm, re.I)
+    if m:
+        snap["reset_text"] = (
+            f"{m.group(2)} {_MONTHS_FA.get(m.group(1).title(), m.group(1))} "
+            f"ساعت {m.group(3)}" + (f" {m.group(4)}" if m.group(4) else ""))
+    else:
+        m = re.search(r"(?:بازنشانی|ریست)[^:\n]*[:：]\s*([^\n]+)", raw)
+        if m:
+            snap["reset_text"] = m.group(1).strip()
+    seg = ""
+    for i, line in enumerate(lines):
+        if re.search(extra_re, line, re.I):
+            seg = line
+            for nxt in lines[i + 1:i + 6]:
+                if (re.search(r"remaining|left|tokens?|剩余|词元|مانده|باقی|توکن",
+                              nxt, re.I)
+                        and not re.search(r"weekly|每周|هفتگی", nxt, re.I)):
+                    seg += "\n" + nxt
+            break
+    if not seg:
+        m = re.search(
+            r"[^\n]*(?:已使用|tokens?\s+(?:left|remaining)|"
+            r"توکن[^\n]*(?:مانده|باقی))[^\n]*", norm, re.I)
+        seg = m.group(0) if m else ""
+    if seg:
+        pm = re.search(
+            r"(\d+(?:\.\d+)?)\s*%\s*(?:used|已使用|استفاده|مصرف)?|"
+            r"(?:used|已使用|استفاده(?: شده)?|مصرف(?: شده)?)\s*[:：]?\s*"
+            r"(\d+(?:\.\d+)?)\s*%", seg, re.I)
+        if pm:
+            snap["extra_used_pct"] = float(pm.group(1) or pm.group(2))
+        rm = re.search(
+            r"(?:剩余|remaining|left|مانده|باقی(?: مانده)?)\s*[:：]?\s*"
+            r"([\d,]+(?:\.\d+)?)\s*"
+            r"(十亿|亿|百万|千|billion|billions|million|millions|"
+            r"thousand|thousands|میلیارد|میلیون|هزار|B|M|K)?", seg, re.I)
+        if not rm:
+            rm = re.search(
+                r"([\d,]+(?:\.\d+)?)\s*"
+                r"(十亿|亿|百万|千|billion|billions|million|millions|"
+                r"thousand|thousands|میلیارد|میلیون|هزار|B|M|K)?\s*(?:个)?\s*"
+                r"(?:tokens?|词元|توکن)?\s*"
+                r"(?:left|remaining|مانده|باقی(?: مانده)?)", seg, re.I)
+        if rm:
+            snap["extra_remaining_billions"] = round(
+                _remaining_billions(_usage_num(rm.group(1)), rm.group(2)), 6)
+    return snap if "weekly_used_pct" in snap else None
+
+
+def fetch_usage():
+    """Live Muse usage via subscription-status (script only, no model)."""
+    try:
+        out = subprocess.run(["subscription-status", "status"],
+                             capture_output=True, text=True, timeout=15)
+        return parse_usage_text(out.stdout or "")
+    except Exception:
+        return None
+
+
+def usage_reply(snap) -> str:
+    lines = ["🪙 مصرف میوز"]
+    if snap and snap.get("weekly_used_pct") is not None:
+        used = snap["weekly_used_pct"]
+        used = int(used) if used == int(used) else used
+        lines.append(f"مصرف هفتگی رایگان: {used}٪ (مانده: {100 - used}٪)")
+    if snap and snap.get("reset_text"):
+        lines.append(f"بازنشانی سقف هفتگی: {snap['reset_text']}")
+    if snap and snap.get("extra_used_pct") is not None:
+        eu = snap["extra_used_pct"]
+        eu = int(eu) if eu == int(eu) else eu
+        rem = snap.get("extra_remaining_billions")
+        rem_text = f"، {rem:g} میلیارد توکن مانده" if rem is not None else ""
+        lines.append(f"مصرف اضافه: {eu}٪ استفاده شده{rem_text}")
+    lines.append("زنده خوانده شد؛ مدل بیدار نشد.")
+    return "\n".join(lines)
+
+
+class Daemon:
+    def __init__(self, cfg: Config, client: BaleClient | None = None):
+        self.cfg = cfg
+        self.queue = FileQueue(cfg.queue_path)
+        self.voice_prefs = VoicePrefs(cfg.queue_path.parent / "voice_prefs.json")
+        self.base = cfg.base_dir
+        self.log_path = self.base / "daemon.log"
+        self.heartbeat_path = self.base / "heartbeat"
+        self._log_lock = threading.Lock()
+        self._stop = threading.Event()
+        self.client = client or BaleClient(
+            cfg.bot_token, log=self.log,
+            max_upload_bytes=cfg.max_upload_mb * 1024 * 1024)
+        self._thinking: dict[str, dict] = {}   # rid -> {chat_id, message_id}
+        # Bounded pool: media downloads/transcription never spawn
+        # unbounded threads, however many voice/photo updates arrive.
+        self._media_pool = ThreadPoolExecutor(max_workers=2,
+                                              thread_name_prefix="media")
+        self._inflight_update_id: int | None = None
+        # /tokens single-flight state: concurrent presses coalesce into
+        # one subscription-status run and one reply per waiting chat.
+        self._tokens_lock = threading.Lock()
+        self._tokens_waiters: dict[tuple, None] = {}
+        self._tokens_running = False
+        self._tokens_thread: threading.Thread | None = None
+        self.started_at = time.time()
+        self._last_poll_ok: float | None = None
+
+    # -- logging / heartbeat ---------------------------------------------
+    def log(self, msg: str) -> None:
+        line = f"{now_iso()} {scrub(msg, self.cfg.bot_token)}"
+        print(line, flush=True)
+        try:
+            with self._log_lock:
+                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                if self.log_path.stat().st_size > 2 * 1024 * 1024:
+                    tail = self.log_path.read_bytes()[-512 * 1024:]
+                    fd = os.open(self.log_path, os.O_WRONLY | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(tail[tail.find(b"\n") + 1:])
+        except Exception:
+            pass
+
+    def heartbeat(self) -> None:
+        try:
+            self.heartbeat_path.write_text(str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
+
+    # -- sending -----------------------------------------------------------
+    def send_text(self, chat_id: int, text: str, thread=None, reply_to=None,
+                  reply_markup=None, rich: bool = False,
+                  start_chunk: int = 0, on_chunk=None) -> int | None:
+        """Send (split if long); reply_markup rides the LAST chunk,
+        quote-reply the first. Returns the last message_id, None on
+        failure (truthy/falsy like the old bool)."""
+        if self.cfg.rich_rtl:
+            text = rtl_wrap(text)
+        chunks = split_text(text)
+        last_id = None
+        for i, chunk in enumerate(chunks):
+            if i < start_chunk:
+                continue  # already delivered on a previous attempt
+            kwargs = {}
+            if reply_markup is not None and i == len(chunks) - 1:
+                kwargs["reply_markup"] = reply_markup
+            r = self.client.send_message(
+                chat_id, chunk, thread=thread, rich=rich,
+                reply_to=reply_to if i == 0 else None, **kwargs)
+            if not r.get("ok"):
+                self.log(f"sendMessage failed chat={chat_id}: {r.get('description')}")
+                return None
+            last_id = (r.get("result") or {}).get("message_id") or last_id
+            if on_chunk is not None:
+                on_chunk(i + 1)
+        return last_id or True  # sent, even if a client omitted the id
+
+    def validate_attachment(self, file_path) -> tuple[Path | None, str | None]:
+        """Attachments may only come from attachment_root; config/log/queue
+        files are hard-denied even inside it; symlinks cannot escape."""
+        if not file_path or not isinstance(file_path, str):
+            return None, "missing file_path"
+        root = self.cfg.attachment_path
+        try:
+            p = Path(file_path).expanduser()
+            if not p.is_absolute():
+                p = root / p
+            p = p.resolve()
+        except Exception as e:
+            return None, str(e)
+        if root not in p.parents and p != root:
+            return None, "outside attachment_root"
+        if p.name in ("config.json", "daemon.log", "state.json",
+                      "cancelled.json", "history.jsonl") or p.suffix == ".claim":
+            return None, "protected file"
+        if not p.is_file():
+            return None, "not a file"
+        if p.stat().st_size > self.cfg.max_upload_mb * 1024 * 1024:
+            return None, "file too large"
+        return p, None
+
+    # -- thinking / typing ---------------------------------------------------
+    def send_thinking(self, rid: str, chat_id: int, thread=None) -> None:
+        if self.cfg.typing_indicator:
+            self.client.send_chat_action(chat_id, "typing", thread)
+        if self.cfg.thinking_text:
+            # No reply keyboard here: deleting a keyboard-bearing
+            # placeholder can drop the persistent 2x2 in Bale clients.
+            r = self.client.send_message(chat_id, self.cfg.thinking_text,
+                                         thread=thread)
+            if r.get("ok"):
+                self._thinking[rid] = {
+                    "chat_id": chat_id,
+                    "message_id": (r.get("result") or {}).get("message_id")}
+
+    def clear_thinking(self, rid: str) -> None:
+        info = self._thinking.pop(rid, None)
+        if info and info.get("message_id"):
+            self.client.call("deleteMessage", info, timeout=10, retries=0)
+
+    def _typing_loop(self) -> None:
+        """Refresh typing every 4s for chats with pending requests.
+        The thread must never die: any error is logged and retried."""
+        while not self._stop.wait(4):
+            try:
+                if not self.cfg.typing_indicator:
+                    continue
+                pending_chats = set()
+                for path in self.queue.pending_requests():
+                    req = load_json(path, {})
+                    if isinstance(req, dict) and isinstance(req.get("chat_id"), int):
+                        pending_chats.add(req["chat_id"])
+                for chat_id in pending_chats:
+                    self.client.send_chat_action(chat_id, "typing")
+            except Exception as e:
+                self.log(f"typing loop error: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+
+    # -- inbound -------------------------------------------------------------
+    def _deterministic_rid(self) -> str:
+        """Request id derived from update_id, so a redelivery after a
+        handler failure re-queues onto the SAME request file instead
+        of creating a duplicate. Direct calls (tests) get a uuid4."""
+        uid = self._inflight_update_id
+        if isinstance(uid, int) and not isinstance(uid, bool):
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, f"bale-update:{uid}"))
+        return str(uuid.uuid4())
+
+    def handle_update(self, upd: dict) -> None:
+        uid = upd.get("update_id")
+        self._inflight_update_id = uid if isinstance(uid, int) \
+            and not isinstance(uid, bool) else None
+        try:
+            self._handle_update_inner(upd)
+        finally:
+            self._inflight_update_id = None
+
+    def _handle_update_inner(self, upd: dict) -> None:
+        if upd.get("message"):
+            self.handle_message(upd["message"])
+        elif upd.get("edited_message"):
+            self.log("ignored edited message (edits do not retrigger)")
+        elif upd.get("callback_query"):
+            self.handle_callback(upd["callback_query"])
+        elif upd.get("pre_checkout_query"):
+            self.log("ignored pre_checkout_query (payments not handled)")
+        else:
+            # Includes any legacy message_reaction shape: Bale has none.
+            self.log(f"ignored update keys={sorted(upd.keys())}")
+
+    def _chat_gate(self, user_id, chat_id) -> bool:
+        """Allowlisted user in their PRIVATE chat only (chat_id == user_id).
+        chat_id None (inline callback) passes on user alone; group/channel
+        chats are never served."""
+        if not self.cfg.user_allowed(user_id):
+            return False
+        return chat_id is None or chat_id == user_id
+
+    def handle_callback(self, cq: dict) -> None:
+        """Inline-button tap: ack immediately (stops the spinner; the
+        worker's real answer follows as a normal reply/edit), then queue
+        an enriched request. Strangers get a silent ack, never work."""
+        sender = cq.get("from") or {}
+        m = cq.get("message") or {}
+        chat_id = (m.get("chat") or {}).get("id")
+        if chat_id is None:
+            # Inline-mode callback: no chat to answer in. Ack and drop
+            # instead of queueing work that can never be delivered.
+            self.log("ignored inline callback (no message/chat)")
+            self._answer_callback(cq.get("id"))
+            return
+        if not self._chat_gate(sender.get("id"), chat_id):
+            self.log(f"ignored callback from non-allowlisted user "
+                     f"id={sender.get('id')} username=@{sender.get('username')}")
+            self._answer_callback(cq.get("id"))
+            return
+        data = cq.get("data") or ""
+        if data.startswith("voice:"):
+            preset = data.split(":", 1)[1]
+            if self.voice_prefs.set(sender.get("id"), preset):
+                label = VOICE_PRESETS[preset][0]
+                self._answer_callback(cq.get("id"), f"صدا: {label} ✅")
+                if chat_id is not None:
+                    self.send_text(chat_id, f"صدای جواب ویس شد: {label} 🎙️",
+                                   m.get("message_thread_id"),
+                                   reply_markup=REPLY_BUTTONS)
+                    sample = {"id": "voice-sample", "user_id": sender.get("id")}
+                    self._deliver_voice(chat_id, "سلام، این صدای جدید منه",
+                                        m.get("message_thread_id"), sample, None)
+            else:
+                self._answer_callback(cq.get("id"))
+            return
+        self._answer_callback(cq.get("id"), self.cfg.callback_ack_text)
+        callback = {"id": cq.get("id"), "data": data,
+                    "inline_message_id": cq.get("inline_message_id"),
+                    "message_id": m.get("message_id"),
+                    "message_text": (m.get("text") or m.get("caption")
+                                     or "")[:600]}
+        self._queue_generic(
+            "callback_query", sender.get("id"), chat_id,
+            m.get("message_thread_id"), data, cq, m.get("message_id"),
+            extra={"callback": callback, "username": sender.get("username"),
+                   "instruction": f"Inline button pressed: "
+                                  f"callback_data={data!r} on message "
+                                  f"{m.get('message_id')}."})
+
+    def _answer_callback(self, callback_id, text: str = "") -> None:
+        if not callback_id:
+            return
+        answer = getattr(self.client, "answer_callback_query", None)
+        if answer is not None:
+            answer(callback_id, text=text or None)
+        else:  # minimal custom client
+            payload = {"callback_query_id": callback_id}
+            if text:
+                payload["text"] = text[:200]
+            self.client.call("answerCallbackQuery", payload,
+                             timeout=10, retries=0)
+
+    def handle_message(self, msg: dict) -> None:
+        chat = msg.get("chat") or {}
+        sender = msg.get("from") or {}
+        chat_id, user_id = chat.get("id"), sender.get("id")
+        if not self.cfg.user_allowed(user_id):
+            self.log(f"ignored message from non-allowlisted user "
+                     f"id={user_id} username=@{sender.get('username')}")
+            return
+        if chat_id != user_id:
+            return  # private chat only; groups/channels ignored silently
+        thread = msg.get("message_thread_id")
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        # A forwarded "/status" is someone else's text, not a command:
+        # it queues as a normal (forward-labelled) message instead.
+        # The same applies to forwarded reply-button labels.
+        forwarded = extract_forward_context(msg) is not None
+        raw_text = (msg.get("text") or "").strip()
+        if not forwarded and raw_text in BUTTON_CMDS:
+            cmd = BUTTON_CMDS[raw_text]
+        else:
+            cmd = (text.split()[0].split("@")[0].lower()
+                   if text.startswith("/") and not forwarded else "")
+        if cmd in ("/cancel", "/start", "/help", "/voice", "/ping",
+                   "/status", "/tokens"):
+            # Local command: a failed reply send must NOT be acked
+            # silently — raise so the poll loop redelivers the update
+            # (poison-acked after 3 failures like any handler error).
+            if not self._handle_command(cmd, msg, chat_id, user_id, thread):
+                raise RuntimeError(f"local command {cmd} reply send failed")
+            return
+        rid = self._deterministic_rid()
+        has_media = any(k in msg for k in MEDIA_KINDS)
+        if has_media:
+            # Durable placeholder first (offset acked only after this),
+            # bounded download thread fills it in; hook skips pending.
+            if self._queue_request(msg, rid, {"kind": "pending", "downloading": True},
+                                   extra={"media_pending": True}):
+                self._media_pool.submit(self._fill_media, msg, rid)
+            return
+        self._queue_request(msg, rid, None)
+
+    def _handle_command(self, cmd, msg, chat_id, user_id, thread) -> bool:
+        """Local commands; returns False when the reply send failed."""
+        if cmd == "/cancel":
+            # Owner cancels the whole chat; anyone else only their own
+            # requests (multi-user chats: no cancelling each other).
+            scope = None if self.cfg.is_owner(user_id) else user_id
+            rids = self.queue.cancel_all(chat_id, user_id=scope)
+            for rid in rids:
+                self.clear_thinking(rid)
+            return bool(self.send_text(
+                chat_id, f"{len(rids)} درخواست در صف لغو شد." if rids
+                else "صف خالیه.", thread, msg.get("message_id"),
+                reply_markup=REPLY_BUTTONS))
+        if cmd in ("/start", "/help"):
+            return bool(self.send_text(
+                chat_id,
+                "سلام 👋 پیام، عکس، ویس، ویدیو یا فایل بفرست.\n"
+                "/status وضعیت پل\n/ping تست پل\n"
+                "/tokens مصرف توکن میوز\n/voice انتخاب صدا\n"
+                "/cancel لغو صف", thread, reply_markup=REPLY_BUTTONS))
+        if cmd == "/voice":
+            return self.send_voice_menu(chat_id, user_id, thread)
+        if cmd == "/ping":
+            return bool(self.send_text(chat_id, self.ping_text(), thread,
+                                       msg.get("message_id"),
+                                       reply_markup=REPLY_BUTTONS))
+        if cmd == "/status":
+            if not self.cfg.is_owner(user_id):
+                return bool(self.send_text(
+                    chat_id, "وضعیت پل فقط برای مالکه.", thread,
+                    msg.get("message_id"), reply_markup=REPLY_BUTTONS))
+            return bool(self.send_text(chat_id, self.status_text(), thread,
+                                       reply_markup=REPLY_BUTTONS))
+        if cmd == "/tokens":
+            if not self.cfg.is_owner(user_id):
+                return bool(self.send_text(
+                    chat_id, "مصرف توکن فقط برای مالکه.", thread,
+                    msg.get("message_id"), reply_markup=REPLY_BUTTONS))
+            self.request_tokens_reply(chat_id, thread)
+            return True
+        return True  # unknown /command: queue it as a normal message
+
+    def send_voice_menu(self, chat_id, user_id, thread=None) -> bool:
+        current = self.voice_prefs.get(user_id)
+        rows, row = [], []
+        for key, (fa, en, *_rest) in VOICE_PRESETS.items():
+            mark = "✅ " if key == current else ""
+            row.append({"text": f"{mark}{fa} · {en}",
+                        "callback_data": f"voice:{key}"})
+            if len(row) == 2:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        return bool(self.send_text(chat_id, "صدای جواب ویس رو انتخاب کن 🎙️",
+                                   thread,
+                                   reply_markup={"inline_keyboard": rows}))
+
+    def ping_text(self) -> str:
+        """Same reply as the first bridge: awake state + heartbeat age."""
+        age = (int(time.time() - self._last_poll_ok)
+               if self._last_poll_ok else None)
+        awake = age is not None and age < 45
+        age_text = "نامشخص" if age is None else f"{age} ثانیه"
+        return f"🏓 pong — {'بیدارم' if awake else 'خوابم'} (سن ضربان: {age_text})"
+
+    def status_text(self) -> str:
+        q = len(self.queue.pending_requests())
+        r = len(self.queue.pending_replies())
+        up = int(time.time() - self.started_at)
+        mode = (f"multi-user ({len(self.cfg.allowed_user_ids)} users)"
+                if self.cfg.multi_user else "single-user")
+        return (f"پل بله OK ({mode}). در صف: {q}، جواب‌های منتظر: {r}، "
+                f"ادعاهای فعال: {self.queue.active_claims(self.cfg.claim_lease_seconds)}، "
+                f"آپ‌تایم: {up // 3600} ساعت و {(up % 3600) // 60} دقیقه.")
+
+    def request_tokens_reply(self, chat_id: int, thread=None):
+        """Async /tokens: never block the poll loop on subscription-status.
+
+        Concurrent presses coalesce: one worker thread, one fetch per
+        batch, one reply per waiting chat. Presses that arrive while a
+        batch is being sent form the next batch on the same thread, so
+        threads never accumulate per press."""
+        with self._tokens_lock:
+            self._tokens_waiters[(chat_id, thread)] = None
+            if self._tokens_running:
+                return self._tokens_thread
+            self._tokens_running = True
+            worker = threading.Thread(target=self._tokens_worker,
+                                      daemon=True)
+            self._tokens_thread = worker
+        worker.start()
+        return worker
+
+    def _tokens_worker(self) -> None:
+        batch_taken = True
+        try:
+            while True:
+                batch_taken = False
+                try:
+                    snap = fetch_usage()
+                except Exception:
+                    snap = None
+                reply = (usage_reply(snap) if snap else
+                         "🪙 مصرف میوز\n"
+                         "الان نتوانستم مقدار مصرف را بخوانم؛ مدل بیدار نشد.")
+                # Take waiters after the fetch so presses during it
+                # coalesce into this batch (one fetch, one reply).
+                with self._tokens_lock:
+                    waiters = list(self._tokens_waiters)
+                    self._tokens_waiters.clear()
+                    batch_taken = True
+                for chat_id, thread in waiters:
+                    try:
+                        self.send_text(chat_id, reply, thread,
+                                       reply_markup=REPLY_BUTTONS)
+                    except Exception as e:
+                        self.log(f"tokens reply failed chat={chat_id}: "
+                                 f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+                with self._tokens_lock:
+                    if not self._tokens_waiters:
+                        return
+        finally:
+            # Never leave the single-flight flag stuck on, even if the
+            # batch above raised: reset, and if presses queued up in
+            # the meantime hand them to a fresh worker.
+            with self._tokens_lock:
+                if not batch_taken:
+                    # Raised before taking the batch: drop it rather
+                    # than respawning a worker that retries it forever.
+                    self._tokens_waiters.clear()
+                if self._tokens_thread is threading.current_thread():
+                    self._tokens_running = False
+                    self._tokens_thread = None
+                    if self._tokens_waiters and not self._stop.is_set():
+                        worker = threading.Thread(
+                            target=self._tokens_worker, daemon=True)
+                        self._tokens_running = True
+                        self._tokens_thread = worker
+                        worker.start()
+
+    def _queue_generic(self, kind, user_id, chat_id, thread, text, raw,
+                       message_id=None, extra=None, thinking=True) -> bool:
+        if not self.cfg.user_allowed(user_id):
+            return False
+        if chat_id is not None and not self.cfg.chat_allowed(chat_id):
+            self.log(f"ignored {kind} from non-allowlisted chat {chat_id}")
+            return False
+        rid = self._deterministic_rid()
+        if self.queue.is_cancelled(rid) \
+                or self.queue.request_path(rid).exists():
+            return False  # redelivery of an already-queued update
+        req = {"id": rid, "kind": kind, "chat_id": chat_id, "user_id": user_id,
+               "is_owner": self.cfg.is_owner(user_id),
+               "message_id": message_id, "message_thread_id": thread,
+               "text": text or "", "history": [], "instruction": "",
+               "media": None, "input_kinds": [kind], "raw": raw,
+               "created_at": now_iso(), **(extra or {})}
+        self.queue.put_request(req)
+        if thinking and chat_id is not None:
+            self.send_thinking(rid, chat_id, thread)
+        self.log(f"queued {kind} {rid}")
+        return True
+
+    def _queue_request(self, msg, rid, media, extra=None) -> bool:
+        if self.queue.is_cancelled(rid) \
+                or self.queue.request_path(rid).exists():
+            return False  # cancelled, or redelivery already queued
+        chat = msg.get("chat") or {}
+        sender = msg.get("from") or {}
+        reply_ctx = extract_reply_context(msg)
+        forward_ctx = extract_forward_context(msg)
+        kinds = [k for k in MEDIA_KINDS + ("location", "contact", "poll", "dice")
+                 if k in msg]
+        req = {"id": rid, "kind": "message", "chat_id": chat.get("id"),
+               "chat_type": chat.get("type"),
+               "user_id": sender.get("id"),
+               "username": sender.get("username"),
+               "from_user": user_brief(sender),
+               "is_owner": self.cfg.is_owner(sender.get("id")),
+               "message_id": msg.get("message_id"),
+               "message_thread_id": msg.get("message_thread_id"),
+               "text": (msg.get("text") or msg.get("caption") or "").strip(),
+               "history": [],
+               "instruction": context_instruction(forward_ctx, reply_ctx),
+               "media": media,
+               "reply_to": reply_ctx, "forward": forward_ctx,
+               "is_forwarded": forward_ctx is not None,
+               "via_bot": user_brief(msg.get("via_bot")),
+               "input_kinds": kinds,
+               "media_group_id": msg.get("media_group_id"),
+               "location": msg.get("location"), "contact": msg.get("contact"),
+               "poll": msg.get("poll"), "raw": msg,
+               "created_at": now_iso(), **(extra or {})}
+        self.queue.put_request(req)
+        self.send_thinking(rid, chat.get("id"), msg.get("message_thread_id"))
+        self.log(f"queued {rid} chat={chat.get('id')}")
+        return True
+
+    def _resume_media(self) -> int:
+        """Startup recovery: re-spawn downloads for requests left
+        media_pending by a previous daemon (crash/restart wedge).
+        The stored raw update carries the file_id to re-download."""
+        n = 0
+        for path in self.queue.pending_requests():
+            req = load_json(path)
+            if not isinstance(req, dict) or not req.get("media_pending"):
+                continue
+            raw = req.get("raw")
+            if isinstance(raw, dict) and not self.queue.is_cancelled(path.stem):
+                self._media_pool.submit(self._fill_media, raw, path.stem)
+                n += 1
+        if n:
+            self.log(f"resumed {n} media-pending request(s)")
+        return n
+
+    def _fill_media(self, msg, rid) -> None:
+        path = self.queue.request_path(rid)
+        try:
+            if self.queue.is_cancelled(rid):
+                return
+            media = self.download_media(msg, rid)
+        except Exception as e:
+            kind = next((k for k in MEDIA_KINDS if k in msg), "media")
+            media = {"kind": kind,
+                     "error": f"download failed: {type(e).__name__}"}
+            self.log(f"media download error {rid}: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+        # Re-check immediately before writing: a cancel that landed
+        # during the download must not be resurrected.
+        if self.queue.is_cancelled(rid) or not path.exists():
+            self.log(f"media update dropped (cancelled/gone) {rid}")
+            return
+        req = load_json(path)
+        if not isinstance(req, dict):
+            return
+        req["media"] = media
+        req["media_pending"] = False
+        # Transcribe voice/audio before the request becomes claimable.
+        # External API transcription stays explicit-opt-in only:
+        # enrich_request's auto backend never picks the API backend.
+        try:
+            enrich_request(req, media_root=self.queue.dir / "media")
+        except Exception as e:
+            self.log(f"transcription error {rid}: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+        if self.queue.is_cancelled(rid) or not path.exists():
+            self.log(f"media update dropped (cancelled/gone) {rid}")
+            return
+        try:
+            atomic_write(path, req)
+        except Exception as e:
+            self.log(f"media write error {rid}: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return
+        if self.queue.is_cancelled(rid):
+            # Cancel raced the write itself: remove the resurrection.
+            path.unlink(missing_ok=True)
+            self.queue.release_claim(rid)
+            self.log(f"media update dropped (cancelled) {rid}")
+            return
+        self.log(f"media ready {rid}: {media.get('kind')}")
+
+    def download_media(self, msg, rid) -> dict:
+        """Download the largest/best variant of photo/voice/video/file."""
+        kind = next((k for k in MEDIA_KINDS if k in msg), None)
+        if not kind:
+            return {"kind": "none"}
+        obj = msg[kind]
+        if kind == "photo" and isinstance(obj, list) and obj:
+            obj = max(obj, key=lambda p: p.get("file_size") or 0)
+        if not isinstance(obj, dict) or not obj.get("file_id"):
+            return {"kind": kind, "error": "no file_id"}
+        ext = EXT_BY_KIND.get(kind, "")
+        if kind == "document" and obj.get("file_name"):
+            ext = Path(obj["file_name"]).suffix[:10] or ext
+        dest = self.queue.dir / "media" / f"{rid}-{kind}{ext}"
+        r = self.client.download_file(
+            obj["file_id"], dest, self.cfg.max_download_mb * 1024 * 1024)
+        if not r.get("ok"):
+            return {"kind": kind, "error": r.get("description", "download failed"),
+                    "file_id": obj["file_id"]}
+        return {"kind": kind, "path": r["path"], "bytes": r["bytes"],
+                "file_id": obj["file_id"],
+                "mime_type": obj.get("mime_type"),
+                "duration": obj.get("duration"),
+                "file_name": obj.get("file_name")}
+
+    # -- outbound delivery ---------------------------------------------------
+    def _park_delivery(self, path: Path, rid: str, is_reply: bool) -> None:
+        """Park an undeliverable file AND clean up its request/claim/
+        thinking placeholder, so it can never be re-claimed in a loop."""
+        self.queue.park_failed(path)
+        if is_reply:
+            self.clear_thinking(rid)
+            self.queue.request_path(rid).unlink(missing_ok=True)
+            self.queue.release_claim(rid)
+
+    def deliver_file(self, path: Path, *, is_reply: bool) -> None:
+        data = load_json(path)
+        rid = path.stem
+        if not isinstance(data, dict):
+            self._park_delivery(path, rid, is_reply)
+            self.log(f"parked non-object {'reply' if is_reply else 'outbound'} {rid}")
+            return
+        if is_reply and self.queue.is_cancelled(rid):
+            path.unlink(missing_ok=True)
+            self.clear_thinking(rid)
+            self.queue.request_path(rid).unlink(missing_ok=True)
+            self.queue.release_claim(rid)
+            self.log(f"cancelled reply suppressed {rid}")
+            return
+        req = load_json(self.queue.request_path(rid), {}) if is_reply else {}
+        if not isinstance(req, dict):
+            req = {}
+        chat_id = data.get("chat_id")
+        if chat_id is None and is_reply:
+            chat_id = req.get("chat_id")
+        if not self.cfg.chat_allowed(chat_id):
+            self._park_delivery(path, rid, is_reply)
+            self.log(f"parked delivery to non-allowlisted chat {chat_id} ({rid})")
+            return
+        st = data.setdefault("_delivery", {"attempts": 0, "next_try": 0})
+        if not isinstance(st, dict):
+            st = data["_delivery"] = {"attempts": 0, "next_try": 0}
+        if time.time() < st.get("next_try", 0):
+            return
+
+        def persist() -> None:
+            # Per-part progress, persisted as each part lands so a
+            # retry never re-sends a completed part.
+            try:
+                atomic_write(path, data)
+            except OSError as e:
+                self.log(f"delivery progress persist failed {rid}: {e}")
+
+        try:
+            self._deliver_payload(chat_id, data, req, state=st,
+                                  persist=persist)
+        except ValueError as e:
+            # Deterministic payload problem (bad keyboard/reaction/
+            # attachment): retrying can never fix it, park immediately.
+            self._park_delivery(path, rid, is_reply)
+            self.log(f"parked {rid} invalid payload: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return
+        except Exception as e:
+            st["attempts"] = st.get("attempts", 0) + 1
+            if st["attempts"] >= MAX_DELIVERY_ATTEMPTS:
+                self._park_delivery(path, rid, is_reply)
+                self.log(f"parked {rid} after {st['attempts']} attempts: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            else:
+                st["next_try"] = time.time() + min(2 ** st["attempts"], 300)
+                atomic_write(path, data)
+                self.log(f"delivery retry {rid} attempt {st['attempts']}: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return
+        path.unlink(missing_ok=True)
+        if is_reply:
+            self.queue.request_path(rid).unlink(missing_ok=True)
+            self.queue.release_claim(rid)
+            self.clear_thinking(rid)
+        self.log(f"delivered {'reply' if is_reply else 'outbound'} {rid}")
+
+    def _deliver_payload(self, chat_id: int, data: dict,
+                         req: dict | None = None, state: dict | None = None,
+                         persist=None) -> None:
+        """Reply/outbound payload (all fields optional, at least one
+        action required):
+          text, attachments/file_path   as before
+          inline_keyboard | buttons     inline buttons on the text (last
+                                        chunk) or first attachment; when
+                                        absent, the persistent 2x2 reply
+                                        keyboard rides that message instead
+                                        (a message cannot carry both)
+          reaction                      IGNORED on Bale (no reactions);
+                                        text/attachments still deliver
+          rich: true                    send text as Bale Markdown as-is;
+                                        default plain (Markdown-neutralised)
+          edit_message_id               edit that message instead of
+                                        sending (text and/or keyboard;
+                                        [] keyboard removes buttons)
+          reply_to_message_id           quote-reply target
+          quote_reply: true             quote-reply the request message
+        Invalid specs raise ValueError (parked, never retried)."""
+        req = req or {}
+        state = state if state is not None else {}
+        persist = persist or (lambda: None)
+        thread = data.get("message_thread_id") or req.get("message_thread_id")
+        text = data.get("text")
+        if text is not None and not isinstance(text, str):
+            raise ValueError("text must be a string")
+        markup = normalize_inline_keyboard(
+            data.get("inline_keyboard", data.get("buttons")))
+        if "reaction" in data:
+            self.log("reaction field ignored (Bale has no reactions)")
+        rich = data.get("rich") is True
+        edit_id = data.get("edit_message_id")
+        if edit_id is not None and (not isinstance(edit_id, int)
+                                    or isinstance(edit_id, bool)):
+            raise ValueError("edit_message_id must be an integer")
+        attachments = data.get("attachments") or []
+        if data.get("file_path"):
+            attachments = [{"type": data.get("type", "document"),
+                            "file_path": data["file_path"]}] + list(attachments)
+        if edit_id is not None and attachments:
+            raise ValueError("edit_message_id cannot combine with attachments")
+        if markup is not None and not text and not attachments \
+                and edit_id is None:
+            raise ValueError("inline_keyboard needs text, an attachment, "
+                             "or edit_message_id")
+        if not text and not attachments and edit_id is None:
+            if "reaction" in data:
+                return  # reaction-only reply: inert success on Bale
+            raise ValueError("empty delivery (no text, attachments or edit)")
+        # Pre-validate EVERY attachment before sending anything, so a
+        # bad attachment never leaves a half-delivered reply behind.
+        validated: list[Path | None] = []
+        if state.get("sent_attachments"):
+            markup = None  # consumed by an earlier attachment
+        for i, att in enumerate(attachments):
+            if i < state.get("sent_attachments", 0):
+                continue  # already delivered on a previous attempt
+            if att.get("file_id"):
+                validated.append(None)
+            else:
+                p, err = self.validate_attachment(
+                    att.get("file_path") or att.get("path"))
+                if err:
+                    raise ValueError(f"attachment blocked: {err}")
+                validated.append(p)
+        if edit_id is None and markup is None:
+            # Final reply with no worker inline keyboard: restore/keep
+            # the persistent reply buttons on the text (last chunk),
+            # voice note, or first attachment, whichever sends first.
+            markup = REPLY_BUTTONS
+
+        def send_reply_text() -> None:
+            reply_to = data.get("reply_to_message_id") or (
+                req.get("message_id") if data.get("quote_reply") else None)
+
+            def on_chunk(n):
+                state["sent_text_chunks"] = n
+                persist()
+
+            if not self.send_text(
+                    chat_id, text, thread, reply_to,
+                    reply_markup=markup or None, rich=rich,
+                    start_chunk=state.get("sent_text_chunks", 0),
+                    on_chunk=on_chunk):
+                raise RuntimeError("sendMessage failed")
+            state["sent_text"] = True
+            persist()
+
+        if edit_id is not None:
+            if not state.get("sent_edit"):
+                self._deliver_edit(chat_id, edit_id, text, markup, rich=rich)
+                state["sent_edit"] = True
+                persist()
+        elif text and (state.get("sent_text") or state.get("sent_voice")):
+            markup = None  # consumed on a previous attempt
+        elif text and wants_voice_reply(req, data,
+                                        self.cfg.voice_reply_to_voice) \
+                and not any(a.get("type") == "voice"
+                            for a in attachments if isinstance(a, dict)):
+            if self._deliver_voice(chat_id, text, thread, req, markup):
+                state["sent_voice"] = True
+                persist()
+                markup = None  # consumed by the voice message
+            else:  # TTS/send failed: honest text fallback
+                send_reply_text()
+                markup = None
+        elif text:
+            send_reply_text()
+            markup = None  # consumed by the text message
+        for att in attachments:
+            if not isinstance(att, dict):
+                raise ValueError("attachment must be an object")
+            if att.get("file_id"):
+                method = {"photo": "sendPhoto", "voice": "sendVoice",
+                          "video": "sendVideo", "audio": "sendAudio"}.get(
+                              att.get("type"), "sendDocument")
+                field = att.get("type") if att.get("type") in (
+                    "photo", "voice", "video", "audio") else "document"
+                payload = {"chat_id": chat_id, field: att["file_id"]}
+                if att.get("caption"):
+                    cap = truncate_caption(att["caption"])
+                    payload["caption"] = cap if rich else escape_bale_markdown(cap)
+                if markup is not None:
+                    payload["reply_markup"] = markup
+                    markup = None
+                r = self.client.call(method, payload, timeout=30)
+            else:
+                p = validated[i]
+                kwargs = {}
+                if markup is not None:
+                    kwargs["reply_markup"] = markup
+                    markup = None
+                r = self.client.send_file(
+                    chat_id, att.get("type", "document"), p,
+                    caption=truncate_caption(att.get("caption")),
+                    thread=thread, rich=rich, **kwargs)
+            if not r.get("ok"):
+                raise RuntimeError(f"attachment send failed: {r.get('description')}")
+            state["sent_attachments"] = i + 1
+            persist()
+
+    def _deliver_voice(self, chat_id, text, thread, req, markup) -> bool:
+        """Speak the reply as a voice note. False -> caller sends text."""
+        rid = req.get("id") or "outbound"
+        dest = self.cfg.attachment_path / f"voice-{rid}.ogg"
+        res = synthesize(text, dest, preset=self.voice_prefs.get(req.get("user_id")))
+        if not res.ok:
+            self.log(f"voice reply TTS unavailable ({res.backend}: "
+                     f"{res.detail}); sending text")
+            return False
+        # Inline markup wins when present; otherwise the voice note
+        # carries the persistent reply keyboard (also for /voice samples).
+        kwargs = {"reply_markup": markup if markup is not None
+                  else REPLY_BUTTONS}
+        r = self.client.send_file(chat_id, "voice", res.path,
+                                  thread=thread, **kwargs)
+        dest.unlink(missing_ok=True)
+        if not r.get("ok"):
+            self.log(f"sendVoice failed: {r.get('description')}; "
+                     "sending text")
+            return False
+        self.log(f"voice reply sent via {res.backend}")
+        return True
+
+    def _deliver_edit(self, chat_id: int, edit_id: int, text, markup,
+                      rich: bool = False) -> None:
+        if text:
+            if self.cfg.rich_rtl:
+                text = rtl_wrap(text)
+            r = self.client.edit_message_text(chat_id, edit_id, text,
+                                              reply_markup=markup, rich=rich)
+        elif markup is not None:
+            r = self.client.edit_message_reply_markup(chat_id, edit_id, markup)
+        else:
+            raise ValueError("edit_message_id needs text or inline_keyboard")
+        if not r.get("ok") and "not modified" not in \
+                str(r.get("description", "")).lower():
+            raise RuntimeError(f"edit failed: {r.get('description')}")
+
+    def _reply_loop(self) -> None:
+        # The thread must never die: guard the whole iteration, not
+        # just each file (pending_* scans race deletions).
+        while not self._stop.wait(0.5):
+            try:
+                for path in self.queue.pending_replies():
+                    try:
+                        self.deliver_file(path, is_reply=True)
+                    except Exception as e:
+                        self.log(f"reply loop error {path.name}: "
+                                 f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+                for path in self.queue.pending_outbound():
+                    try:
+                        self.deliver_file(path, is_reply=False)
+                    except Exception as e:
+                        self.log(f"outbound loop error {path.name}: "
+                                 f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            except Exception as e:
+                self.log(f"reply loop error: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+
+    # -- main loop -------------------------------------------------------------
+    def run(self) -> int:
+        lock_f = open(self.base / "daemon.instance.lock", "w")
+        try:
+            fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.log("another daemon instance running in this directory; exiting")
+            return 0
+        (self.base / "daemon.pid").write_text(str(os.getpid()), encoding="utf-8")
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: self._stop.set())
+
+        me = self.client.call("getMe", {}, timeout=15, retries=1)
+        if me.get("ok"):
+            self.log(f"bot identity ok: @{(me.get('result') or {}).get('username')}")
+        elif me.get("error_code") in (401, 404):
+            raise SystemExit("FATAL: Bale rejected the bot token (getMe "
+                             f"{me.get('error_code')}). Check the vault marker/config.")
+        else:
+            self.log(f"getMe inconclusive: {me.get('description')}; continuing")
+        if self.cfg.bot_commands:
+            self.client.call("setMyCommands",
+                             {"commands": self.cfg.bot_commands},
+                             timeout=15, retries=0)
+
+        state = self.queue.load_state()
+        offset = state["offset"]
+        seen_ids = [u for u in state["seen_update_ids"]
+                    if isinstance(u, int) and not isinstance(u, bool)]
+        seen_deque: deque[int] = deque(seen_ids[-2000:], maxlen=2000)
+        seen: set[int] = set(seen_deque)
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            # First run: skip backlog. A failed probe must NEVER fall
+            # back to offset 0 (that would replay up to 2000 old
+            # updates); retry, then exit loudly.
+            offset = None
+            for attempt in range(3):
+                r = self.client.call("getUpdates",
+                                     {"offset": -1, "timeout": 0},
+                                     timeout=15, retries=0)
+                result = r.get("result") if isinstance(r, dict) else None
+                if r.get("ok") and isinstance(result, list):
+                    last = result[-1].get("update_id") if result else None
+                    if not result:
+                        offset = 0
+                    elif isinstance(last, int) \
+                            and not isinstance(last, bool):
+                        offset = last + 1
+                    if offset is not None:
+                        break
+                self.log(f"initial offset probe failed "
+                         f"(attempt {attempt + 1}/3): "
+                         f"{r.get('description') if isinstance(r, dict) else r}")
+                if attempt < 2:
+                    self._stop.wait(2)
+            if offset is None:
+                raise SystemExit(
+                    "FATAL: initial getUpdates offset probe failed; "
+                    "refusing to start at offset 0 and replay backlog.")
+            self.queue.save_state(offset, list(seen_deque))
+            self.log(f"new state, backlog skipped offset={offset}")
+
+        self._resume_media()
+        threading.Thread(target=self._reply_loop, daemon=True).start()
+        threading.Thread(target=self._typing_loop, daemon=True).start()
+        self.log(f"daemon start offset={offset}")
+        failures: dict[int, int] = {}
+        while not self._stop.is_set():
+            self.heartbeat()
+            r = self.client.call(
+                "getUpdates",
+                {"offset": offset, "limit": 100,
+                 "timeout": self.cfg.poll_timeout_seconds},
+                timeout=self.cfg.poll_timeout_seconds + 10, retries=0)
+            if not isinstance(r, dict) or not r.get("ok"):
+                desc = r.get("description") if isinstance(r, dict) else r
+                code = r.get("error_code") if isinstance(r, dict) else None
+                if code == 409:
+                    self.log("getUpdates 409 Conflict: another process polls "
+                             "with the SAME bot token. Stop the other instance; "
+                             "retrying in 30s.")
+                    self._stop.wait(30)
+                    continue
+                params = r.get("parameters") if isinstance(r, dict) else None
+                retry_after = params.get("retry_after") \
+                    if isinstance(params, dict) else None
+                if not isinstance(retry_after, (int, float)) \
+                        or isinstance(retry_after, bool):
+                    retry_after = 0
+                wait = min(max(2, retry_after + 1), 60)
+                self.log(f"getUpdates error {desc}; wait {wait}s")
+                self._stop.wait(wait)
+                continue
+            result = r.get("result")
+            if not isinstance(result, list):
+                self.log(f"getUpdates malformed result "
+                         f"{type(result).__name__}; wait 2s")
+                self._stop.wait(2)
+                continue
+            offset_before = offset
+            for upd in result:
+                if not isinstance(upd, dict):
+                    self.log("ignored non-object update")
+                    continue
+                uid = upd.get("update_id")
+                if not isinstance(uid, int) or isinstance(uid, bool):
+                    # Cannot ack what we cannot identify; later updates
+                    # in the batch still advance the offset past it.
+                    self.log(f"ignored update with non-int "
+                             f"update_id={uid!r}")
+                    continue
+                if uid in seen:
+                    offset = max(offset, uid + 1)
+                    continue  # redelivery: already handled, never twice
+                try:
+                    self.handle_update(upd)
+                except Exception as e:
+                    n = failures.get(uid, 0) + 1
+                    failures[uid] = n
+                    self.log(f"handle error update={uid} failure {n}: "
+                             f"{scrub(str(e), self.cfg.bot_token)[:200]}")
+                    if n < 3:
+                        self._stop.wait(1)
+                        break  # do not ack; Bale redelivers
+                    self.log(f"poison update {uid} acked after 3 failures")
+                failures.pop(uid, None)
+                if len(seen_deque) == seen_deque.maxlen:
+                    seen.discard(seen_deque[0])
+                seen_deque.append(uid)
+                seen.add(uid)
+                offset = max(offset, uid + 1)
+                self.queue.save_state(offset, list(seen_deque))
+            # Heartbeat age for /ping is measured from the PREVIOUS
+            # poll completion: only stamp after this batch is handled,
+            # so a ping inside the batch never reports age ~0.
+            self._last_poll_ok = time.time()
+            if result and offset == offset_before:
+                # Nothing ackable (e.g. only malformed updates): back
+                # off instead of busy-looping on the same batch.
+                self._stop.wait(5)
+        self.log("daemon stopping (signal)")
+        return 0
+
+
+def main() -> int:
+    cfg = load_config()
+    try:
+        cfg_path = cfg.base_dir / "config.json"
+        if cfg_path.exists():
+            os.chmod(cfg_path, 0o600)  # may contain the bot token
+    except OSError:
+        pass
+    return Daemon(cfg).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,54 @@
+{
+    "allowed_chat_ids": [],
+    "allowed_user_ids": [
+        123456789
+    ],
+    "attachment_root": "outbox",
+    "bot_commands": [
+        {
+            "command": "start",
+            "description": "شروع"
+        },
+        {
+            "command": "help",
+            "description": "راهنما"
+        },
+        {
+            "command": "status",
+            "description": "وضعیت پل"
+        },
+        {
+            "command": "ping",
+            "description": "تست پل"
+        },
+        {
+            "command": "tokens",
+            "description": "مصرف توکن میوز"
+        },
+        {
+            "command": "voice",
+            "description": "انتخاب صدای ویس"
+        },
+        {
+            "command": "cancel",
+            "description": "لغو درخواست‌های در صف"
+        }
+    ],
+    "bot_token": "hsurr:custom.bale-bridge",
+    "callback_ack_text": "",
+    "claim_lease_seconds": 300,
+    "history_char_cap": 600,
+    "history_limit": 4,
+    "max_download_mb": 20,
+    "max_upload_mb": 20,
+    "max_workers": 2,
+    "multi_user": false,
+    "owner_user_id": null,
+    "poll_timeout_seconds": 25,
+    "queue_dir": "./queue",
+    "queue_reactions": false,
+    "rich_rtl": false,
+    "thinking_text": "⏳ دارم فکر می‌کنم…",
+    "typing_indicator": true,
+    "voice_reply_to_voice": true
+}

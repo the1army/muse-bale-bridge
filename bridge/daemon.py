@@ -708,13 +708,13 @@ class Daemon:
                 # Never silently delete: park the corrupt batch in
                 # queue/failed/ so it stays inspectable/recoverable.
                 failed_dir = self.queue.dir / "failed"
-                failed_dir.mkdir(parents=True, exist_ok=True)
-                dest = failed_dir / path.name
-                n_suffix = 1
-                while dest.exists():
-                    dest = failed_dir / f"{path.stem}.{n_suffix}{path.suffix}"
-                    n_suffix += 1
                 try:
+                    failed_dir.mkdir(parents=True, exist_ok=True)
+                    dest = failed_dir / path.name
+                    n_suffix = 1
+                    while dest.exists():
+                        dest = failed_dir / f"{path.stem}.{n_suffix}{path.suffix}"
+                        n_suffix += 1
                     path.replace(dest)
                     self.log("parked malformed persisted batch "
                              f"{path.name} in queue/failed/")

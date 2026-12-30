@@ -244,7 +244,7 @@ python3 tests/test_extras.py      # transcribe/status panel/installer
 python3 tests/test_bale_shim.py   # send-bale shim + hook payload
 python3 tests/test_sleep_wake.py  # sleep sync client/drain/config
 node --test sleep-worker/tests/worker.test.mjs  # sleep worker
-# 294 Python checks + 13 worker tests at 1.3.1
+# 295 Python checks + 13 worker tests at 1.3.2
 ```
 
 ## Security review
@@ -283,7 +283,7 @@ the next poll from the saved offset.
 ## Versioning
 
 Semantic versioning: breaking change → major, new feature → minor,
-bug fix → patch. Current version: 1.3.1
+bug fix → patch. Current version: 1.3.2
 (`bridge/__init__.py: __version__`). Every update bumps the version
 by its importance and gets Persian notes in CHANGELOG.md (and a
 GitHub Release when the maintainer publishes one).

@@ -63,11 +63,22 @@ def daemon_alive(base: Path) -> bool:
         pid = int(pid_file.read_text(encoding="utf-8").strip())
         if pid <= 0:
             return False
-        argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes()
-                .decode("utf-8", "replace").split("\0") if a]
+        proc = Path(f"/proc/{pid}/cmdline")
+        if proc.exists():  # Linux
+            argv = [a for a in proc.read_bytes()
+                    .decode("utf-8", "replace").split("\0") if a]
+        else:  # macOS / no /proc
+            import subprocess
+            out = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, timeout=5)
+            if out.returncode != 0:
+                return False
+            argv = out.stdout.split()
         target = str((base / "run_daemon.py").resolve())
         return any(a == target or
-                   str(Path(a).resolve()) == target for a in argv[1:])
+                   (a.endswith("run_daemon.py") and
+                    str(Path(a).resolve()) == target) for a in argv[1:])
     except Exception:
         return False
 

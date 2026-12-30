@@ -35,8 +35,12 @@ def build_url(token: str, method: str) -> str:
     """Bot API URL with the token as a single path segment.
 
     Works identically for raw tokens and hsurr: surrogates."""
-    segment = urllib.parse.quote(f"bot{token}", safe="")
-    return urllib.parse.unquote(f"{API_BASE}/{segment}/{method}")
+    # Raw segment on purpose: percent-encoding breaks Secure Vault
+    # surrogate substitution. Reject anything that could escape the
+    # single path segment instead.
+    if not token or any(c in token for c in "/?# \t\r\n"):
+        raise ValueError("invalid bot token segment")
+    return f"{API_BASE}/bot{token}/{method}"
 
 
 def build_file_url(token: str, file_path: str) -> str:
@@ -95,7 +99,9 @@ class BaleClient:
         if self._surrogate_cache and now - self._surrogate_cache[0] < 60:
             return self._surrogate_cache[1]
         import sys
-        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        _bin = "/opt/muse/skills/custom-connector-setup/bin"
+        if _bin not in sys.path:
+            sys.path.insert(0, _bin)
         from dynamic_credentials import dynamic_credential_entry
         surrogate = dynamic_credential_entry(self.token[len("hsurr:"):])["surrogate"]
         self._surrogate_cache = (now, surrogate)

@@ -186,6 +186,7 @@ class FileQueue:
             slots = max_workers - self.active_claims(lease_seconds)
             if slots <= 0:
                 return claimed
+            cancelled = set(self._cancelled())
             for path in self.pending_requests():
                 if len(claimed) >= slots:
                     break
@@ -202,7 +203,7 @@ class FileQueue:
                 if req.get("media_pending"):
                     continue
                 rid = path.stem
-                if self.is_cancelled(rid):
+                if rid in cancelled:
                     continue
                 if self._claim_locked(rid, lease_seconds):
                     claimed.append(rid)

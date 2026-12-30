@@ -249,6 +249,6 @@ the next poll from the saved offset.
 
 Semantic versioning, published as GitHub Releases (not a changelog in
 the repo): breaking change → major, new feature → minor, bug fix →
-patch. Current version: 1.0.0 (`bridge/__init__.py: __version__`).
+patch. Current version: 1.0.1 (`bridge/__init__.py: __version__`).
 Every update bumps the version by its importance and gets a release
 with Persian notes.

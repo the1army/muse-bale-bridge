@@ -113,9 +113,14 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         replied[key] = {"status": "sending", "chat_id": chat_id}
         tmp = state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(replied, ensure_ascii=False), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(state_path)
+
+        def write_state() -> None:
+            tmp.write_text(json.dumps(replied, ensure_ascii=False),
+                           encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(state_path)
+
+        write_state()
 
         client = BaleClient(
             cfg.bot_token,
@@ -136,21 +141,21 @@ def main(argv: list[str] | None = None) -> int:
                     p = (Path.cwd() / p)
                 p = p.resolve()
                 root = cfg.attachment_path
-                if root not in p.parents or not p.is_file():
+                protected = {"config.json", "daemon.log", "state.json",
+                             "cancelled.json", "history.jsonl"}
+                if (root not in p.parents or not p.is_file()
+                        or p.name in protected
+                        or p.name.endswith(".claim")):
                     print("refused: file must exist under attachment_root "
                           f"({root})", file=sys.stderr)
                     replied.pop(key, None)
-                    tmp.write_text(json.dumps(replied, ensure_ascii=False),
-                                   encoding="utf-8")
-                    tmp.replace(state_path)
+                    write_state()
                     return 2
                 if p.stat().st_size > cfg.max_upload_mb * 1024 * 1024:
                     print("refused: file exceeds max_upload_mb "
                           f"({cfg.max_upload_mb} MB)", file=sys.stderr)
                     replied.pop(key, None)
-                    tmp.write_text(json.dumps(replied, ensure_ascii=False),
-                                   encoding="utf-8")
-                    tmp.replace(state_path)
+                    write_state()
                     return 2
                 caption = truncate_caption(" ".join(rest[1:]) or None)
                 result = client.send_file(
@@ -163,10 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         if result.get("ok"):
             replied[key] = {"status": "sent", "chat_id": chat_id,
                             "message_id": (result.get("result") or {}).get("message_id")}
-            tmp.write_text(json.dumps(replied, ensure_ascii=False),
-                           encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            tmp.replace(state_path)
+            write_state()
             print(json.dumps({"ok": True, "for": key,
                               "message_id": replied[key]["message_id"]}))
             return 0
@@ -180,16 +182,11 @@ def main(argv: list[str] | None = None) -> int:
                       and chunks_sent == 0 and not result.get("partial"))
         if definitive:
             replied.pop(key, None)
-            tmp.write_text(json.dumps(replied, ensure_ascii=False),
-                           encoding="utf-8")
-            tmp.replace(state_path)
+            write_state()
         else:
             replied[key] = {"status": "uncertain", "chat_id": chat_id,
                             "chunks_sent": chunks_sent}
-            tmp.write_text(json.dumps(replied, ensure_ascii=False),
-                           encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            tmp.replace(state_path)
+            write_state()
         print(json.dumps({"ok": False, "for": key,
                           "error": result.get("description", "send failed"),
                           "key_released": definitive}))

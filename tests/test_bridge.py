@@ -553,6 +553,46 @@ texts = [p for m, p in sent if m == "sendMessage"]
 check("retry skips completed text part",
       len(texts) == 1 and flaky["n"] == 2 and not out.exists())
 
+# multi-attachment: each file sent once, in order; retry skips sent ones
+d5b = fresh_daemon("d-multi")
+multi_files = []
+for name in ("m1.txt", "m2.txt", "m3.txt"):
+    f = TMP / "d-multi" / "outbox" / name
+    f.write_text(name)
+    multi_files.append(f)
+sent_names: list[str] = []
+fail_second = {"armed": True}
+
+
+class MultiClient(MockClient):
+    def send_file(self, chat_id, kind, path, caption=None, thread=None,
+                  reply_markup=None, rich=False):
+        if fail_second["armed"] and Path(path).name == "m2.txt":
+            fail_second["armed"] = False
+            return {"ok": False, "description": "net down"}
+        sent_names.append(Path(path).name)
+        return {"ok": True, "result": {"message_id": 9}}
+
+
+d5b.client = MultiClient()
+out = d5b.queue.dir / "outbound" / f"{uuid.uuid4()}.json"
+atomic_write(out, {"chat_id": 111, "attachments": [
+    {"file_path": str(f)} for f in multi_files]})
+d5b.deliver_file(out, is_reply=False)         # m1 ok, m2 fails
+saved = load_json(out)
+saved["_delivery"]["next_try"] = 0
+atomic_write(out, saved)
+d5b.deliver_file(out, is_reply=False)         # retry: m2 + m3 only
+check("multi-attachment order + retry skips sent",
+      sent_names == ["m1.txt", "m2.txt", "m3.txt"] and not out.exists())
+
+# non-dict attachment parks immediately (ValueError path, no retries)
+out = d5b.queue.dir / "outbound" / f"{uuid.uuid4()}.json"
+atomic_write(out, {"chat_id": 111, "attachments": ["foo"]})
+d5b.deliver_file(out, is_reply=False)
+check("non-dict attachment parked at once",
+      (d5b.queue.dir / "failed" / out.name).exists())
+
 # parked reply cleans request + claim + thinking
 d6 = fresh_daemon("d-park")
 prid = str(uuid.uuid4())

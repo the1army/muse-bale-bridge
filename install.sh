@@ -175,18 +175,16 @@ chmod +x hooks/queue-wake.sh run_daemon.py 2>/dev/null || true
 # --- verify ------------------------------------------------------------------
 if [ "$SKIP_TESTS" = 0 ]; then
   say "running offline tests..."
-  if python3 tests/test_bridge.py >/dev/null; then
-    say "tests/test_bridge.py: PASS"
-  else
-    die "tests/test_bridge.py FAILED -- not a healthy install; run it directly to see why"
-  fi
-  if [ -f tests/test_extras.py ]; then
-    if python3 tests/test_extras.py >/dev/null; then
-      say "tests/test_extras.py: PASS"
-    else
-      die "tests/test_extras.py FAILED -- run it directly to see why"
+  for t in tests/test_bridge.py tests/test_features.py \
+           tests/test_extras.py tests/test_bale_shim.py; do
+    if [ -f "$t" ]; then
+      if python3 "$t" >/dev/null; then
+        say "$t: PASS"
+      else
+        die "$t FAILED -- not a healthy install; run it directly to see why"
+      fi
     fi
-  fi
+  done
 fi
 
 # --- optional systemd user service -------------------------------------------
@@ -222,6 +220,10 @@ fi
 if [ "$START" = 1 ] && [ "$USE_SYSTEMD" = 0 ]; then
   if grep -q 'PUT_YOUR_BOT_TOKEN' config.json; then
     say "not starting: config.json still has the placeholder token"
+  elif grep -q 'hsurr:custom.bale-bridge' config.json && \
+       [ ! -d /opt/muse ]; then
+    say "not starting: config.json uses the Muse Secure Vault marker;"
+    say "outside Muse, set BALE_BOT_TOKEN and re-run with --force"
   else
     nohup python3 -u run_daemon.py >>daemon.log 2>&1 &
     say "daemon started in background (pid $!, log: daemon.log)"

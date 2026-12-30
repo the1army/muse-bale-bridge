@@ -886,20 +886,23 @@ class Daemon:
             raise ValueError("empty delivery (no text, attachments or edit)")
         # Pre-validate EVERY attachment before sending anything, so a
         # bad attachment never leaves a half-delivered reply behind.
-        validated: list[Path | None] = []
-        if state.get("sent_attachments"):
+        validated: dict[int, Path | None] = {}
+        already_sent = state.get("sent_attachments", 0)
+        if already_sent:
             markup = None  # consumed by an earlier attachment
         for i, att in enumerate(attachments):
-            if i < state.get("sent_attachments", 0):
+            if i < already_sent:
                 continue  # already delivered on a previous attempt
+            if not isinstance(att, dict):
+                raise ValueError("attachment must be an object")
             if att.get("file_id"):
-                validated.append(None)
+                validated[i] = None
             else:
                 p, err = self.validate_attachment(
                     att.get("file_path") or att.get("path"))
                 if err:
                     raise ValueError(f"attachment blocked: {err}")
-                validated.append(p)
+                validated[i] = p
         if edit_id is None and markup is None:
             # Final reply with no worker inline keyboard: restore/keep
             # the persistent reply buttons on the text (last chunk),
@@ -944,9 +947,9 @@ class Daemon:
         elif text:
             send_reply_text()
             markup = None  # consumed by the text message
-        for att in attachments:
-            if not isinstance(att, dict):
-                raise ValueError("attachment must be an object")
+        for i, att in enumerate(attachments):
+            if i < already_sent:
+                continue  # delivered on a previous attempt; never resend
             if att.get("file_id"):
                 method = {"photo": "sendPhoto", "voice": "sendVoice",
                           "video": "sendVideo", "audio": "sendAudio"}.get(

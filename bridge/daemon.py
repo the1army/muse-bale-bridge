@@ -35,6 +35,7 @@ from .interactions import (context_instruction,
                            extract_forward_context, extract_reply_context,
                            normalize_inline_keyboard, user_brief)
 from .queue import FileQueue, atomic_write, load_json, now_iso
+from .sleep_sync import DrainedIds, SleepSyncThread
 from .textutil import rtl_wrap, split_text, truncate_caption
 from .transcribe import enrich_request
 from .tts import VOICE_PRESETS, synthesize, wants_voice_reply
@@ -239,6 +240,11 @@ class Daemon:
         self._tokens_thread: threading.Thread | None = None
         self.started_at = time.time()
         self._last_poll_ok: float | None = None
+        # Sleep wake-up path (off unless sleep_wake_enabled): cloud
+        # queue drained ids + heartbeat/drain thread, started in run().
+        self._sleep_drained = DrainedIds(cfg.queue_path) \
+            if cfg.sleep_wake_enabled else None
+        self._sleep_thread: SleepSyncThread | None = None
 
     # -- logging / heartbeat ---------------------------------------------
     def log(self, msg: str) -> None:
@@ -1442,6 +1448,33 @@ class Daemon:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: self._stop.set())
 
+        if self.cfg.sleep_wake_enabled:
+            # Reclaim polling BEFORE the first getUpdates: while the
+            # sleep webhook is armed Bale will not serve getUpdates,
+            # so the heartbeat (worker deletes the webhook) must land
+            # first. The sync thread itself starts later, after the
+            # startup sweeps, and its first tick drains the cloud queue.
+            self._sleep_thread = SleepSyncThread(
+                self.cfg, self.handle_update, log=self.log,
+                unanswered_claimed=lambda: self.queue.active_claims(
+                    self.cfg.claim_lease_seconds),
+                drained=self._sleep_drained)
+            self._startup_hb = {}
+            for attempt in range(3):
+                try:
+                    hb = self._sleep_thread.client.heartbeat()
+                    self._startup_hb = hb if isinstance(hb, dict) else {}
+                    self.log("sleep heartbeat on startup: "
+                             f"reclaim={hb.get('reclaim')} "
+                             f"pending={hb.get('pending')}")
+                    break
+                except Exception as e:
+                    if attempt == 2:
+                        self.log("sleep startup heartbeat failed (webhook "
+                                 f"may still be armed): {scrub(str(e))[:160]}")
+                    else:
+                        self._stop.wait(2)
+
         me = self.client.call("getMe", {}, timeout=15, retries=1)
         if me.get("ok"):
             self.log(f"bot identity ok: @{(me.get('result') or {}).get('username')}")
@@ -1491,12 +1524,29 @@ class Daemon:
                     "refusing to start at offset 0 and replay backlog.")
             self.queue.save_state(offset, list(seen_deque))
             self.log(f"new state, backlog skipped offset={offset}")
+        # Updates the sleep webhook already handled (queued or local
+        # commands like /ping) can be redelivered to getUpdates after
+        # wake-up, because polling offset never acked them. Advance
+        # past them so nothing is answered twice.
+        last_handled = (getattr(self, "_startup_hb", {}) or {}).get(
+            "last_handled_update_id")
+        if (isinstance(last_handled, int)
+                and not isinstance(last_handled, bool)
+                and offset <= last_handled):
+            offset = last_handled + 1
+            self.queue.save_state(offset, list(seen_deque))
+            self.log(f"offset advanced past sleep-webhook updates: {offset}")
 
         self.sweep_thinking()
         self.sweep_parked()
         self._resume_media()
         threading.Thread(target=self._reply_loop, daemon=True).start()
         threading.Thread(target=self._typing_loop, daemon=True).start()
+        if self.cfg.sleep_wake_enabled and self._sleep_thread is not None:
+            # First tick drains the sleep queue into the local queue.
+            self._sleep_thread.start()
+            self.log("sleep wake-up sync enabled "
+                     f"(worker {self.cfg.sleep_worker_url})")
         self.log(f"daemon start offset={offset}")
         failures: dict[int, int] = {}
         while not self._stop.is_set():
@@ -1511,8 +1561,18 @@ class Daemon:
                 code = r.get("error_code") if isinstance(r, dict) else None
                 if code == 409:
                     self.log("getUpdates 409 Conflict: another process polls "
-                             "with the SAME bot token. Stop the other instance; "
-                             "retrying in 30s.")
+                             "with the SAME bot token, or the sleep webhook "
+                             "is still armed. Retrying in 30s.")
+                    if self._sleep_thread is not None:
+                        # Webhook-vs-polling transition: ask the worker
+                        # to delete the webhook, then keep polling.
+                        try:
+                            self._sleep_thread.client.webhook_off()
+                            self.log("sleep webhook deleted after 409; "
+                                     "polling reclaimed")
+                        except Exception as e:
+                            self.log("sleep webhook-off after 409 failed: "
+                                     f"{scrub(str(e))[:160]}")
                     self._stop.wait(30)
                     continue
                 params = r.get("parameters") if isinstance(r, dict) else None
@@ -1543,7 +1603,8 @@ class Daemon:
                     self.log(f"ignored update with non-int "
                              f"update_id={uid!r}")
                     continue
-                if uid in seen:
+                if uid in seen or (self._sleep_drained is not None
+                                   and uid in self._sleep_drained):
                     offset = max(offset, uid + 1)
                     continue  # redelivery: already handled, never twice
                 try:
@@ -1572,6 +1633,8 @@ class Daemon:
                 # Nothing ackable (e.g. only malformed updates): back
                 # off instead of busy-looping on the same batch.
                 self._stop.wait(5)
+        if self._sleep_thread is not None:
+            self._sleep_thread.stop()
         self.log("daemon stopping (signal)")
         return 0
 

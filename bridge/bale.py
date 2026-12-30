@@ -68,6 +68,9 @@ def scrub(text, token: str = "") -> str:
     t = re.sub(r"(?i)\b(token|api[_-]?key|password|passwd|secret)\b(\s*[:=]\s*|\s+)\S+",
                r"\1\2<redacted>", t)
     t = re.sub(r"(https?://)[^/@\s:]+:[^/@\s]+@", r"\1<redacted>@", t)
+    # Sleep-worker webhook URL carries its secret as the last path
+    # segment (Bale setWebhook has no secret header): never log it.
+    t = re.sub(r"(/webhook/)[^/\s\"']+", r"\1<redacted>", t)
     return t
 
 

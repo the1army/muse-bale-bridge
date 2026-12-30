@@ -61,9 +61,15 @@ Bale ◀──sendMessage/sendFile── daemon
 - Edited messages: queued text is replaced in place; an edit during
   execution is recorded in `queue/edits/<id>.json` for the worker to
   re-read before replying; edits after the answer are ignored.
-- Awake-only: while Muse sleeps, messages stay in Bale (last 2000
-  updates, 24h) and are answered on wake. There is no sleep-wake
-  path and no external service is used for one.
+- Awake-only by default: while Muse sleeps, messages stay in Bale
+  (last 2000 updates, 24h) and are answered on wake. The optional
+  sleep wake-up path (`sleep_wake_enabled`, `sleep-worker/`,
+  `bridge/sleep_sync.py`, docs/SLEEP-WAKE.fa.md) adds a Cloudflare
+  Worker + D1 queue + wake email mirroring muse-telegram-bridge:
+  heartbeat lease 35s arms the Bale webhook (secret in URL path —
+  Bale has no webhook secret header), local commands are answered
+  by the worker without waking the model, and the daemon reclaims
+  polling (deleteWebhook) and drains the cloud queue on wake.
 
 ## Bale differences handled
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=muse-bale-bridge-v2 daemon
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/workspace/bale-bridge-v2
+ExecStart=/usr/bin/python3 -u %h/workspace/bale-bridge-v2/run_daemon.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

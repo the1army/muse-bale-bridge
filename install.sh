@@ -118,6 +118,7 @@ src, dst = Path(sys.argv[1]), Path(sys.argv[2])
 ignore = shutil.ignore_patterns(
     ".git", "queue", "outbox", "config.json", "daemon.log", "daemon.pid",
     "daemon.instance.lock", "heartbeat", "state.json", "cancelled.json",
+    "secrets.local.json",
     "__pycache__", "*.pyc", "state")
 shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
 PY
@@ -269,7 +270,8 @@ chmod +x hooks/queue-wake.sh run_daemon.py 2>/dev/null || true
 if [ "$SKIP_TESTS" = 0 ]; then
   say "running offline tests..."
   for t in tests/test_bridge.py tests/test_features.py \
-           tests/test_extras.py tests/test_bale_shim.py; do
+           tests/test_extras.py tests/test_bale_shim.py \
+           tests/test_sleep_wake.py; do
     if [ -f "$t" ]; then
       if python3 "$t" >/dev/null; then
         say "$t: PASS"

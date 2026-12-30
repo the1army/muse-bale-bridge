@@ -52,6 +52,11 @@
     "queue_dir": "./queue",
     "queue_reactions": false,
     "rich_rtl": false,
+    "sleep_drain_seconds": 15,
+    "sleep_heartbeat_seconds": 10,
+    "sleep_secrets_file": "secrets.local.json",
+    "sleep_wake_enabled": false,
+    "sleep_worker_url": "",
     "thinking_text": "⏳ دارم فکر می‌کنم…",
     "typing_indicator": true,
     "voice_reply_to_voice": true

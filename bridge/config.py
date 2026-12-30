@@ -64,6 +64,19 @@ class Config:
     max_workers: int = 2
     claim_lease_seconds: int = 300
     poll_timeout_seconds: int = 25
+    # -- sleep wake-up (email) path, off by default -------------------
+    # When enabled, a Cloudflare Worker (sleep-worker/) receives Bale
+    # webhook updates while this environment sleeps, queues them in D1
+    # and sends a wake email (no message text) to Muse Mail. The local
+    # daemon heartbeats the worker and drains its queue on wake.
+    # sleep_worker_url is the Worker's public base URL (non-secret).
+    # The shared QUEUE_SECRET is NOT in config.json: it lives in
+    # secrets.local.json (mode 0600, gitignored) or BALE_QUEUE_SECRET.
+    sleep_wake_enabled: bool = False
+    sleep_worker_url: str = ""
+    sleep_secrets_file: str = "secrets.local.json"
+    sleep_heartbeat_seconds: int = 10
+    sleep_drain_seconds: int = 15
     bot_commands: list[dict] = field(default_factory=lambda: list(DEFAULT_COMMANDS))
     # Directory the config file lives in; relative paths resolve from here.
     base_dir: Path = REPO
@@ -181,9 +194,31 @@ def validate(cfg: Config) -> Config:
         if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
             errs.append(f"{key} must be an integer in [{lo}, {hi}]")
     for key in ("rich_rtl", "typing_indicator", "multi_user",
-                "queue_reactions", "voice_reply_to_voice"):
+                "queue_reactions", "voice_reply_to_voice",
+                "sleep_wake_enabled"):
         if not isinstance(getattr(cfg, key), bool):
             errs.append(f"{key} must be true or false")
+    if not isinstance(cfg.sleep_worker_url, str):
+        errs.append("sleep_worker_url must be a string")
+    elif cfg.sleep_wake_enabled:
+        url = cfg.sleep_worker_url.strip()
+        if not url.startswith("https://") or " " in url \
+                or "<" in url or ">" in url:
+            errs.append(
+                "sleep_wake_enabled needs sleep_worker_url set to the "
+                "deployed Worker's https:// base URL (no placeholders)")
+        cfg.sleep_worker_url = url.rstrip("/")
+    if not isinstance(cfg.sleep_secrets_file, str) \
+            or not cfg.sleep_secrets_file.strip() \
+            or cfg.sleep_secrets_file.startswith(("/", "~")) \
+            or ".." in Path(cfg.sleep_secrets_file).parts:
+        errs.append("sleep_secrets_file must be a relative path inside "
+                    "the bridge directory")
+    for key, lo, hi in (("sleep_heartbeat_seconds", 5, 60),
+                        ("sleep_drain_seconds", 5, 300)):
+        v = getattr(cfg, key)
+        if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+            errs.append(f"{key} must be an integer in [{lo}, {hi}]")
     bc = cfg.bot_commands
     if not isinstance(bc, list) or len(bc) > 100 or any(
             not isinstance(c, dict)

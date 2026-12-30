@@ -13,3 +13,9 @@ __pycache__/
 state/
 .venv-stt/
 models/
+secrets.local.json
+sleep-worker/wrangler.toml
+sleep-worker/.wrangler/
+history.jsonl
+thinking.json
+IMPLEMENTATION-REPORT.fa.md

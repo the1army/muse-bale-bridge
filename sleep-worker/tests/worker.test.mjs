@@ -155,11 +155,11 @@ test("owner message queues once, wakes, dedupes redelivery", async () => {
   const env = makeEnv(); baleCalls = [];
   let smtpCalls = 0;
   const smtp = async () => { smtpCalls++; return "sent"; };
-  const r1 = await handleWebhookUpdate(env, msgUpdate(1, "سلام هدا"), { smtp });
+  const r1 = await handleWebhookUpdate(env, msgUpdate(1, "سلام"), { smtp });
   assert.equal(r1.queued, true);
   assert.equal(r1.wake, "sent");
   assert.equal(env.DB.queue.length, 1);
-  const r2 = await handleWebhookUpdate(env, msgUpdate(1, "سلام هدا"), { smtp });
+  const r2 = await handleWebhookUpdate(env, msgUpdate(1, "سلام"), { smtp });
   assert.equal(r2.duplicate, true);
   assert.equal(env.DB.queue.length, 1);
   assert.equal(smtpCalls, 1); // 30s slot + backoff debounce

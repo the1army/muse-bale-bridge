@@ -3,7 +3,7 @@
 Private bridge between the owner and their Muse on Bale
 (see `LICENSE` for the MIT licence).
 
-## Architecture (awake-only)
+## Architecture (awake by default, optional sleep wake-up)
 
 ```
 Bale ──getUpdates long-poll──▶ daemon (run_daemon.py)

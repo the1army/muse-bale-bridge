@@ -378,7 +378,7 @@ async function handleLocalCommand(env, msg, cmd, now) {
   } else if (cmd === "/voice") {
     text = "انتخاب صدا وقتی بیدارم انجام می‌شود؛ الان خوابم و مدل بیدار نشد.";
   } else { // /start /help
-    text = "سلام! من هدا هستم. پیام بفرست؛ اگر خواب باشم با ایمیل بیدار می‌شم و همین‌جا جواب می‌دم.\n"
+    text = "سلام! پیام بفرست؛ اگر خواب باشم با ایمیل بیدار می‌شم و همین‌جا جواب می‌دم.\n"
       + "دستورهای محلی: /ping /status /tokens /cancel";
   }
   await bale(env, "sendMessage", { chat_id: chatId, text });

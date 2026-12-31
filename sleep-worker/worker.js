@@ -361,46 +361,72 @@ export async function bale(env, method, params) {
   }
 }
 
-// Delete a status bubble; on failure persist it in status_cleanup
-// for cron retries (idempotent: "message not found" is success).
+// Delete a status bubble. The (chat_id, message_id) row is
+// persisted in status_cleanup BEFORE the first delete attempt, so
+// a Worker stop or a failed delete can never lose the bubble id;
+// cron retries until Bale confirms (idempotent: "message not
+// found" is success). D1 failures are logged, never swallowed.
 export async function deleteStatusBubble(env, chatId, messageId, now) {
   if (!Number.isInteger(chatId) || !Number.isInteger(messageId)) {
     return false;
+  }
+  try {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO status_cleanup"
+      + "(chat_id,message_id,attempts,next_try,ts) VALUES(?,?,0,?,?)"
+    ).bind(chatId, messageId, now + 60, now).run();
+  } catch (e) {
+    console.error("status_cleanup persist failed",
+                  safeErr(e, "d1"));
+    await noteBaleError(env, "status_cleanup_persist_failed");
+    return false; // id not durable yet: do not attempt the delete
   }
   const out = await bale(env, "deleteMessage",
     { chat_id: chatId, message_id: messageId }).catch(() => null);
   const desc = String((out && out.description) || "").toLowerCase();
   if ((out && out.ok) || desc.includes("message not found")
       || desc.includes("message to delete not found")) {
-    await env.DB.prepare(
-      "DELETE FROM status_cleanup WHERE chat_id=? AND message_id=?"
-    ).bind(chatId, messageId).run().catch(() => {});
+    try {
+      await env.DB.prepare(
+        "DELETE FROM status_cleanup WHERE chat_id=? AND message_id=?"
+      ).bind(chatId, messageId).run();
+    } catch (e) {
+      // Row stays; cron retry gets "message not found" and clears.
+      console.error("status_cleanup clear failed", safeErr(e, "d1"));
+    }
     return true;
   }
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO status_cleanup"
-    + "(chat_id,message_id,attempts,next_try,ts) VALUES(?,?,0,?,?)"
-  ).bind(chatId, messageId, now + 60, now).run().catch(() => {});
-  return false;
+  return false; // row already persisted above; cron retries
 }
 
 export async function processStatusCleanup(env, now) {
-  const rows = await env.DB.prepare(
-    "SELECT chat_id,message_id,attempts FROM status_cleanup "
-    + "WHERE next_try<=? LIMIT 20"
-  ).bind(now).all().catch(() => null);
+  let rows = null;
+  try {
+    rows = await env.DB.prepare(
+      "SELECT chat_id,message_id,attempts FROM status_cleanup "
+      + "WHERE next_try<=? LIMIT 20"
+    ).bind(now).all();
+  } catch (e) {
+    console.error("status_cleanup scan failed", safeErr(e, "d1"));
+    return 0;
+  }
   let done = 0;
   for (const r of (rows && rows.results) || []) {
     if (await deleteStatusBubble(env, r.chat_id, r.message_id, now)) {
       done++;
     } else {
       const attempts = (Number(r.attempts) || 0) + 1;
-      await env.DB.prepare(
-        "UPDATE status_cleanup SET attempts=?, next_try=? "
-        + "WHERE chat_id=? AND message_id=?"
-      ).bind(attempts,
-             now + Math.min(60 * (2 ** Math.min(attempts, 4)), 900),
-             r.chat_id, r.message_id).run().catch(() => {});
+      try {
+        await env.DB.prepare(
+          "UPDATE status_cleanup SET attempts=?, next_try=? "
+          + "WHERE chat_id=? AND message_id=?"
+        ).bind(attempts,
+               now + Math.min(60 * (2 ** Math.min(attempts, 4)), 900),
+               r.chat_id, r.message_id).run();
+      } catch (e) {
+        console.error("status_cleanup backoff failed",
+                      safeErr(e, "d1"));
+      }
     }
   }
   return done;
@@ -1174,8 +1200,21 @@ async function idempotencyClaim(env, key, method, now) {
   return { pending: true };
 }
 
-async function idempotencyFinish(env, key, out) {
+async function idempotencyFinish(env, key, out, method) {
   const code = out && out.error_code;
+  // deleteMessage is idempotent at Bale ("message not found" is
+  // success), and status-bubble cleanup retries with one stable
+  // key per bubble: a failed delete must release the key so the
+  // retry really re-attempts instead of replaying the failure.
+  if (method === "deleteMessage" && !(out && out.ok)) {
+    const desc = String((out && out.description) || "").toLowerCase();
+    if (!desc.includes("message not found")
+        && !desc.includes("message to delete not found")) {
+      await env.DB.prepare("DELETE FROM idempotency WHERE key=?")
+        .bind(key).run().catch(() => {});
+      return;
+    }
+  }
   // Definitive rejections (429 / other 4xx) delivered nothing, so the
   // key is released and a retry may really re-attempt. Ambiguous
   // failures (network, 5xx) keep the stored result: retrying with the
@@ -1221,7 +1260,7 @@ export async function relayApiCall(env, method, params, key) {
     }
   }
   const out = minimalResult(env, await bale(env, method, checked.params));
-  if (key) await idempotencyFinish(env, key, out);
+  if (key) await idempotencyFinish(env, key, out, method);
   return { status: 200, body: out };
 }
 
@@ -1373,7 +1412,7 @@ export async function relayUpload(env, req, url) {
   } catch (e) {
     out = { ok: false, description: safeErr(e, "bale-upload") };
   }
-  if (key) await idempotencyFinish(env, key, out);
+  if (key) await idempotencyFinish(env, key, out, method);
   return { status: 200, body: out };
 }
 

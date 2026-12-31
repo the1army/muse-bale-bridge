@@ -126,6 +126,7 @@ ignore = shutil.ignore_patterns(
     "daemon.log", "daemon.pid",
     "daemon.instance.lock", "heartbeat", "state.json", "cancelled.json",
     "history.jsonl", "thinking.json", "status_cleanup.json",
+    "status_finished.json",
     "usage_last.json",
     "voice_prefs.json",
     "secrets.local.json", "IMPLEMENTATION-REPORT.fa.md",

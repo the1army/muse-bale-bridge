@@ -918,6 +918,191 @@ check("replacement bubble orphaned by delivery race is deleted",
               for m, p in sent)
       and load_json(TMP / "d-status-race" / "status_cleanup.json") == [])
 
+
+# --- 1.5.3: persistent tombstone, DELIVERING, sweep, stable key ----------
+# Tombstone survives restart and >24h; expires only after the TTL.
+dtomb = fresh_daemon("d-status-tombstone")
+dtomb.queue.put_request({"id": "rid-tomb", "chat_id": 111, "text": "x"})
+dtomb._thinking["rid-tomb"] = {"chat_id": 111, "message_id": 42,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳", "text": "⏳", "custom": True}
+dtomb.clear_thinking("rid-tomb")
+check("finished tombstone persisted to disk",
+      "rid-tomb" in load_json(TMP / "d-status-tombstone"
+                              / "status_finished.json"))
+dtomb2 = fresh_daemon("d-status-tombstone")  # restart
+sent.clear()
+check("late status after restart never resurrects bubble",
+      dtomb2.update_status("rid-tomb", "⏳ جمع‌بندی") is False
+      and not any(m == "sendMessage" for m, _ in sent))
+atomic_write(TMP / "d-status-tombstone" / "status_finished.json",
+             {"rid-tomb": _time.time() - 25 * 3600})
+check("tombstone still holds after 25h",
+      fresh_daemon("d-status-tombstone")._status_is_finished("rid-tomb"))
+atomic_write(TMP / "d-status-tombstone" / "status_finished.json",
+             {"rid-tomb": _time.time() - 8 * 86400})
+check("tombstone expires after TTL",
+      not fresh_daemon("d-status-tombstone")._status_is_finished("rid-tomb"))
+
+# DELIVERING: creation/edit/refresh closed; failure -> ACTIVE again.
+ddlv = fresh_daemon("d-status-delivering")
+ddlv.queue.put_request({"id": "rid-dlv", "chat_id": 111, "text": "x"})
+ddlv.send_thinking("rid-dlv", 111)
+ddlv._begin_status_delivery("rid-dlv")
+sent.clear()
+check("delivering closes status edit/create/refresh",
+      ddlv.update_status("rid-dlv", "⏳ مرحله") is False
+      and ddlv.refresh_stale_status(now=_time.time() + 9999) == 0
+      and not any(m in ("sendMessage", "editMessageText") for m, _ in sent)
+      and ddlv._thinking["rid-dlv"]["state"] == "delivering")
+ddlv._end_status_delivery("rid-dlv")
+check("failed delivery returns bubble to ACTIVE",
+      ddlv._thinking["rid-dlv"]["state"] == "active"
+      and ddlv.update_status("rid-dlv", "⏳ مرحله تازه") is True)
+
+# deliver_file: status edit attempted mid-send is refused; success
+# ends in CLOSING (tombstone) with the bubble deleted exactly once.
+class MidSendStatusClient(MockClient):
+    daemon_ref = None
+    mid_result = None
+    def send_message(self, chat_id, text, thread=None, reply_to=None,
+                     reply_markup=None, rich=False):
+        self.mid_result = self.daemon_ref.update_status(
+            "rid-mid", "⏳ جمع‌بندی را آماده می‌کنم…")
+        return super().send_message(chat_id, text, thread=thread,
+                                    reply_to=reply_to,
+                                    reply_markup=reply_markup, rich=rich)
+dmid = fresh_daemon("d-status-midsend", client=MidSendStatusClient())
+dmid.client.daemon_ref = dmid
+dmid.queue.put_request({"id": "rid-mid", "chat_id": 111, "text": "x"})
+dmid.send_thinking("rid-mid", 111)
+atomic_write(dmid.queue.reply_path("rid-mid"), {"text": "جواب نهایی"})
+sent.clear()
+dmid.deliver_file(dmid.queue.reply_path("rid-mid"), is_reply=True)
+check("mid-delivery status refused, bubble closed after success",
+      dmid.client.mid_result is False
+      and dmid._status_is_finished("rid-mid")
+      and "rid-mid" not in dmid._thinking
+      and [m for m, _ in sent].count("deleteMessage") == 1)
+
+# Delivery failure (send fails): bubble back to ACTIVE, retry pending.
+class SendFailClient(MockClient):
+    def send_message(self, *a, **k):
+        return {"ok": False, "description": "boom"}
+dfail = fresh_daemon("d-status-sendfail", client=SendFailClient())
+dfail.queue.put_request({"id": "rid-sf", "chat_id": 111, "text": "x"})
+dfail._thinking["rid-sf"] = {"chat_id": 111, "message_id": 42,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳", "text": "⏳", "custom": True}
+atomic_write(dfail.queue.reply_path("rid-sf"), {"text": "جواب"})
+dfail.deliver_file(dfail.queue.reply_path("rid-sf"), is_reply=True)
+check("failed delivery keeps live bubble for retry",
+      not dfail._status_is_finished("rid-sf")
+      and not dfail._status_is_delivering("rid-sf")
+      and dfail._thinking["rid-sf"]["state"] == "active")
+
+# Save failures are logged, never silent.
+import bridge.daemon as _daemon_mod
+dlog = fresh_daemon("d-status-savelog")
+_logs = []
+dlog.log = _logs.append
+_real_atomic = _daemon_mod.atomic_write
+_daemon_mod.atomic_write = lambda *a, **k: (_ for _ in ()).throw(
+    OSError("disk full"))
+try:
+    _ok1 = dlog._save_thinking()
+    _ok2 = dlog._save_status_cleanup()
+    _ok3 = dlog._save_status_finished()
+finally:
+    _daemon_mod.atomic_write = _real_atomic
+check("persist failures logged and reported",
+      _ok1 is False and _ok2 is False and _ok3 is False
+      and len(_logs) == 3
+      and any("thinking persist failed" in m for m in _logs)
+      and any("status cleanup persist failed" in m for m in _logs))
+
+# Stable relay idempotency key per bubble across cleanup retries.
+class KeyClient(MockClient):
+    keys = []
+    def call(self, method, payload=None, timeout=35, multipart=None,
+             retries=None, **kw):
+        self.keys.append(kw.get("idempotency_key"))
+        return {"ok": False, "network_error": True,
+                "description": "relay unreachable: RemoteDisconnected"}
+dkey = fresh_daemon("d-status-key", client=KeyClient())
+dkey.cfg.relay_enabled = True
+dkey.enqueue_status_cleanup(111, 4242, "rid-key")
+dkey.process_status_cleanup(force=True)
+check("delete cleanup reuses one stable idempotency key",
+      KeyClient.keys == ["status-delete-111-4242"] * 2)
+
+# Periodic sweep keeps batch bubbles, removes true orphans.
+from bridge.daemon import STATUS_SWEEP_INTERVAL
+dsw = fresh_daemon("d-status-sweep")
+dsw._thinking["rid-batch"] = {"chat_id": 111, "message_id": 42,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳", "text": "⏳", "custom": False}
+dsw._batches[(111, 111)] = {"rid": "rid-batch"}
+check("sweep keeps batch bubble before request file exists",
+      dsw.sweep_thinking() == 0 and "rid-batch" in dsw._thinking
+      and 30 <= STATUS_SWEEP_INTERVAL <= 60)
+dsw._batches.clear()
+check("sweep removes orphan once batch is gone",
+      dsw.sweep_thinking() == 1 and "rid-batch" not in dsw._thinking)
+
+# Matrix: deterministic scenarios x30 + 1000 seeded interleavings.
+# Invariant: after finish, no status op ever recreates a bubble and
+# no cleanup entry is left behind (delete succeeds in the mock).
+import random as _random
+dmx = fresh_daemon("d-status-matrix")
+_matrix_ok = 0
+for _i in range(30):
+    _rid = f"rid-mx-{_i}"
+    dmx.queue.put_request({"id": _rid, "chat_id": 111, "text": "x"})
+    dmx.send_thinking(_rid, 111)
+    dmx._begin_status_delivery(_rid)
+    assert dmx.update_status(_rid, "⏳ جمع‌بندی") is False
+    dmx._end_status_delivery(_rid)
+    assert dmx.update_status(_rid, "⏳ مرحله") is True
+    dmx.clear_thinking(_rid)
+    assert dmx.update_status(_rid, "⏳ دیررس") is False
+    assert _rid not in dmx._thinking
+    _matrix_ok += 1
+check("status matrix scenarios x30", _matrix_ok == 30)
+_rng = _random.Random(153)
+_random_ok = 0
+for _i in range(1000):
+    _rid = f"rid-rnd-{_i}"
+    dmx.queue.put_request({"id": _rid, "chat_id": 111, "text": "x"})
+    _ops = ["send", "update", "begin", "end", "refresh", "clear",
+            "late"]
+    _rng.shuffle(_ops)
+    _finished = False
+    for _op in _ops:
+        if _op == "send":
+            dmx.send_thinking(_rid, 111)
+        elif _op == "update":
+            dmx.update_status(_rid, "⏳ مرحله")
+        elif _op == "begin":
+            dmx._begin_status_delivery(_rid)
+        elif _op == "end":
+            dmx._end_status_delivery(_rid)
+        elif _op == "refresh":
+            dmx.refresh_stale_status(now=_time.time() + 9999)
+        elif _op == "clear":
+            dmx.clear_thinking(_rid)
+            _finished = True
+        elif _op == "late" and _finished:
+            assert dmx.update_status(_rid, "⏳ دیررس") is False
+            assert _rid not in dmx._thinking
+    if not _finished:
+        dmx.clear_thinking(_rid)
+    assert _rid not in dmx._thinking
+    assert dmx.update_status(_rid, "⏳ دیررس") is False
+    _random_ok += 1
+check("status random interleavings x1000 seed=153",
+      _random_ok == 1000 and dmx._status_cleanup == [])
+
 # last-seen usage: recorded, persisted, payload has no stale age line
 du = fresh_daemon("d-usage-last")
 du.record_usage({"ts": 1700000000, "weekly_used_pct": 12.0})

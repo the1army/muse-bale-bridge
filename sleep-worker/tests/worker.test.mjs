@@ -499,6 +499,62 @@ test("failed status bubble delete persists and cron retry clears it", async () =
     && c.body.message_id === 9100));
 });
 
+
+test("status cleanup row persists BEFORE first delete attempt", async () => {
+  const env = makeEnv(); baleCalls = []; baleFailDelete = true;
+  const now = Math.floor(Date.now() / 1000);
+  // Wrap fetch: at delete time the cleanup row must already exist.
+  const realFetch = globalThis.fetch;
+  let rowAtDelete = false;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/deleteMessage")) {
+      rowAtDelete = env.DB.statusCleanup.has(OWNER + ":9200");
+    }
+    return realFetch(url, init);
+  };
+  try {
+    assert.equal(await deleteStatusBubble(env, OWNER, 9200, now), false);
+  } finally { globalThis.fetch = realFetch; baleFailDelete = false; }
+  assert.equal(rowAtDelete, true);
+  assert.equal(env.DB.statusCleanup.size, 1);
+});
+
+test("status cleanup D1 persist failure: no delete attempted", async () => {
+  const env = makeEnv(); baleCalls = [];
+  const now = Math.floor(Date.now() / 1000);
+  const realPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (sql.includes("INSERT OR IGNORE INTO status_cleanup")) {
+      return { bind: () => ({ run: async () => {
+        throw new Error("d1 down"); } }) };
+    }
+    return realPrepare(sql);
+  };
+  assert.equal(await deleteStatusBubble(env, OWNER, 9300, now), false);
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/deleteMessage")).length, 0);
+});
+
+test("relay delete stable key: failure releases, retry re-attempts", async () => {
+  const env = relayEnv(); baleCalls = []; baleFailDelete = true;
+  const key = `status-delete-${OWNER}-9400`;
+  const first = await relayApiCall(env, "deleteMessage",
+    { chat_id: OWNER, message_id: 9400 }, key);
+  assert.equal(first.body.ok, false);
+  baleFailDelete = false;
+  const retry = await relayApiCall(env, "deleteMessage",
+    { chat_id: OWNER, message_id: 9400 }, key);
+  assert.equal(retry.body.ok, true);
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/deleteMessage")).length, 2);
+  // Success is stored: a third call dedupes without a new delete.
+  const third = await relayApiCall(env, "deleteMessage",
+    { chat_id: OWNER, message_id: 9400 }, key);
+  assert.equal(third.body.deduped, true);
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/deleteMessage")).length, 2);
+});
+
 test("tokens in sleep shows last recorded usage with age", async () => {
   const env = makeEnv(); baleCalls = [];
   const now = Math.floor(Date.now() / 1000);

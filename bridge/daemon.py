@@ -59,6 +59,11 @@ EXT_BY_KIND = {"photo": ".jpg", "voice": ".ogg", "audio": ".mp3",
 ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
                    "pre_checkout_query"]  # informational only, never sent
 MAX_DELIVERY_ATTEMPTS = 8
+# Finished-request tombstones outlive restarts for a week (the
+# requirement is at least 24h): a status file/edit that arrives
+# late, even after a restart, can never resurrect a bubble.
+STATUS_TOMBSTONE_TTL = 7 * 86400
+STATUS_SWEEP_INTERVAL = 45  # periodic orphan sweep, seconds
 VOICE_TEXT_CAP = 600  # spoken replies stay short; longer gets an intro
 
 
@@ -271,8 +276,24 @@ class Daemon:
         # Requests whose bubble lifecycle has ended (delivered,
         # cancelled, parked, failed). A late status edit/refresh
         # racing the delete must never resurrect a fresh bubble for
-        # a finished request; tombstones prune after an hour.
-        self._status_finished: dict[str, float] = {}
+        # a finished request. Tombstones persist on disk
+        # (status_finished.json, atomic 0600) for STATUS_TOMBSTONE_TTL
+        # so the guard also holds across restarts.
+        self._status_finished_path = self.base / "status_finished.json"
+        _finished = load_json(self._status_finished_path, {})
+        _now = time.time()
+        self._status_finished: dict[str, float] = {
+            str(r): float(ts) for r, ts in _finished.items()
+            if isinstance(ts, (int, float))
+            and not isinstance(ts, bool)
+            and _now - float(ts) <= STATUS_TOMBSTONE_TTL
+        } if isinstance(_finished, dict) else {}
+        # Requests in explicit DELIVERING state: bubble creation /
+        # replacement / edit is closed while the reply is being
+        # sent; a failed delivery returns to ACTIVE, full success
+        # moves to CLOSING via clear_thinking's tombstone.
+        self._status_delivering: set[str] = set()
+        self._last_status_sweep = 0.0
         loaded = load_json(self._thinking_path, {})
         self._thinking: dict[str, dict] = loaded if isinstance(loaded, dict) else {}
         # Legacy bubbles (older daemon) may lack base_text/text/
@@ -281,6 +302,8 @@ class Daemon:
         for _info in self._thinking.values():
             if isinstance(_info, dict):
                 self._normalize_thinking(_info)
+                if _info.get("state") == "delivering":
+                    _info["state"] = "active"  # crash mid-delivery
         # Last token-usage snapshot actually seen, persisted so the
         # sleep worker can show it (with its age) while asleep.
         self._usage_path = self.base / "usage_last.json"
@@ -388,7 +411,7 @@ class Daemon:
         name = p.name.lower()
         if (name in ("config.json", "daemon.log", "state.json",
                      "cancelled.json", "history.jsonl", "thinking.json",
-                     "status_cleanup.json",
+                     "status_cleanup.json", "status_finished.json",
                      "usage_last.json",
                      "secrets.local.json", "voice_prefs.json",
                      "sleep-drained.json")
@@ -406,11 +429,14 @@ class Daemon:
         return p, None
 
     # -- thinking / typing ---------------------------------------------------
-    def _save_thinking(self) -> None:
+    def _save_thinking(self) -> bool:
         try:
             atomic_write(self._thinking_path, self._thinking)
-        except OSError:
-            pass
+            return True
+        except OSError as e:
+            self.log(f"thinking persist failed: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return False
 
     def _normalize_thinking(self, info: dict) -> dict:
         created = info.get("created_at")
@@ -429,23 +455,69 @@ class Daemon:
         return info
 
     # -- status bubble cleanup (persistent, idempotent) -------------------
+    def _save_status_finished(self) -> bool:
+        try:
+            atomic_write(self._status_finished_path,
+                         self._status_finished)
+            return True
+        except OSError as e:
+            self.log(f"status tombstone persist failed: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return False
+
     def _mark_status_finished(self, rid: str) -> None:
         now = time.time()
         with self._thinking_lock:
+            self._status_delivering.discard(rid)
             self._status_finished[rid] = now
             stale = [r for r, ts in self._status_finished.items()
-                     if now - ts > 3600]
+                     if now - ts > STATUS_TOMBSTONE_TTL]
             for r in stale:
                 self._status_finished.pop(r, None)
+            if len(self._status_finished) > 10000:
+                for r in sorted(self._status_finished,
+                                key=self._status_finished.get)[:-10000]:
+                    self._status_finished.pop(r, None)
+            self._save_status_finished()
 
     def _status_is_finished(self, rid: str) -> bool:
         with self._thinking_lock:
-            return rid in self._status_finished
+            ts = self._status_finished.get(rid)
+            if ts is None:
+                return False
+            if time.time() - ts > STATUS_TOMBSTONE_TTL:
+                self._status_finished.pop(rid, None)
+                self._save_status_finished()
+                return False
+            return True
+
+    # -- explicit DELIVERING state -------------------------------------
+    def _begin_status_delivery(self, rid: str) -> None:
+        with self._thinking_lock:
+            self._status_delivering.add(rid)
+            info = self._thinking.get(rid)
+            if isinstance(info, dict):
+                info["state"] = "delivering"
+                self._save_thinking()
+
+    def _end_status_delivery(self, rid: str) -> None:
+        """Delivery failed and will retry: back to ACTIVE."""
+        with self._thinking_lock:
+            self._status_delivering.discard(rid)
+            info = self._thinking.get(rid)
+            if isinstance(info, dict) and rid not in self._status_finished:
+                info["state"] = "active"
+                self._save_thinking()
+
+    def _status_is_delivering(self, rid: str) -> bool:
+        with self._thinking_lock:
+            return rid in self._status_delivering
 
     def _status_is_live(self, rid: str, message_id=None) -> bool:
         """True only while this request still owns a live bubble:
         not finished/cancelled and still the tracked bubble."""
-        if self._status_is_finished(rid) or self.queue.is_cancelled(rid):
+        if self._status_is_finished(rid) or self.queue.is_cancelled(rid) \
+                or self._status_is_delivering(rid):
             return False
         with self._thinking_lock:
             info = self._thinking.get(rid) or {}
@@ -453,21 +525,31 @@ class Daemon:
             return False
         return message_id is None or info.get("message_id") == message_id
 
-    def _save_status_cleanup(self) -> None:
+    def _save_status_cleanup(self) -> bool:
         try:
             atomic_write(self._status_cleanup_path, self._status_cleanup)
-        except OSError:
-            pass
+            return True
+        except OSError as e:
+            self.log(f"status cleanup persist failed: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return False
 
     def _delete_status_once(self, chat_id, message_id) -> bool:
         """One delete attempt (the client itself retries transient
         network/429/5xx). True when Bale confirms the delete OR the
         message is already gone — both end the bubble lifecycle."""
+        kwargs = {}
+        if getattr(self.cfg, "relay_enabled", False):
+            # Stable per bubble: every cleanup retry of the same
+            # bubble reuses one key (the Worker releases the key on
+            # a failed delete, since delete itself is idempotent).
+            kwargs["idempotency_key"] = \
+                f"status-delete-{chat_id}-{message_id}"
         try:
             r = self.client.call(
                 "deleteMessage",
                 {"chat_id": chat_id, "message_id": message_id},
-                timeout=10, retries=4)
+                timeout=10, retries=4, **kwargs)
         except Exception as e:
             self.log("status delete failed "
                      f"chat={chat_id} msg={message_id}: "
@@ -502,7 +584,11 @@ class Daemon:
                     "chat_id": chat_id, "message_id": message_id,
                     "rid": rid, "attempts": 0, "next_try": 0,
                     "queued_at": time.time()})
-                self._save_status_cleanup()
+                if not self._save_status_cleanup():
+                    # Entry stays in memory and the status loop keeps
+                    # retrying the save+delete; never silent.
+                    self.log("status cleanup kept in memory only "
+                             f"chat={chat_id} msg={message_id}")
         return self.process_status_cleanup(
             only=(chat_id, message_id)) > 0
 
@@ -617,7 +703,8 @@ class Daemon:
         if status_message_id is not None:
             self._inflight_status_consumed = True
             if self._status_is_finished(rid) \
-                    or self.queue.is_cancelled(rid):
+                    or self.queue.is_cancelled(rid) \
+                    or self._status_is_delivering(rid):
                 self.enqueue_status_cleanup(chat_id, status_message_id, rid)
                 return
             now = time.time()
@@ -632,8 +719,10 @@ class Daemon:
             if text:
                 self.update_status(rid, text)
             return
-        if not initial:
-            return
+        if not initial or self._status_is_finished(rid) \
+                or self.queue.is_cancelled(rid) \
+                or self._status_is_delivering(rid):
+            return  # closed lifecycle: never create a bubble
         # No reply keyboard here: deleting a keyboard-bearing
         # placeholder can drop the persistent 2x2 in Bale clients.
         # The inline cancel button is safe (glass, not reply).
@@ -646,6 +735,7 @@ class Daemon:
             with self._thinking_lock:
                 if self._status_is_finished(rid) \
                         or self.queue.is_cancelled(rid) \
+                        or self._status_is_delivering(rid) \
                         or rid in self._thinking:
                     # Finished/cancelled (or a duplicate bubble won)
                     # while the send was in flight: this bubble must
@@ -671,7 +761,8 @@ class Daemon:
         back to delete + fresh bubble so progress stays visible."""
         text = " ".join(str(text or "").split())[:STATUS_TEXT_CAP].strip()
         if not text or self.queue.is_cancelled(rid) \
-                or self._status_is_finished(rid):
+                or self._status_is_finished(rid) \
+                or self._status_is_delivering(rid):
             return False
         with self._thinking_lock:
             info = dict(self._thinking.get(rid) or {})
@@ -699,7 +790,8 @@ class Daemon:
         now = time.time()
         with self._thinking_lock:
             live = rid in self._thinking \
-                and rid not in self._status_finished
+                and rid not in self._status_finished \
+                and rid not in self._status_delivering
             if live:
                 self._thinking[rid].update(
                     message_id=info["message_id"], base_text=text, text=text,
@@ -720,6 +812,8 @@ class Daemon:
         n = 0
         for path in self.queue.pending_status():
             rid = path.stem
+            if self._status_is_delivering(rid):
+                continue  # keep the file; ACTIVE again if delivery fails
             data = load_json(path, {})
             text = data.get("text") if isinstance(data, dict) else None
             try:
@@ -773,7 +867,8 @@ class Daemon:
             if now - created < due or now - updated < due:
                 continue
             if self.queue.is_cancelled(rid) \
-                    or self._status_is_finished(rid):
+                    or self._status_is_finished(rid) \
+                    or self._status_is_delivering(rid):
                 continue
             base = (info.get("base_text") or info.get("text")
                     or self.cfg.thinking_text or "").strip()
@@ -792,7 +887,8 @@ class Daemon:
             if new_mid is not None:
                 with self._thinking_lock:
                     live = rid in self._thinking \
-                        and rid not in self._status_finished
+                        and rid not in self._status_finished \
+                        and rid not in self._status_delivering
                     if live:
                         self._thinking[rid].update(
                             message_id=new_mid, text=shown,
@@ -815,6 +911,10 @@ class Daemon:
                 self.process_status_updates()
                 self.refresh_stale_status()
                 self.process_status_cleanup()
+                if time.time() - self._last_status_sweep \
+                        >= STATUS_SWEEP_INTERVAL:
+                    self._last_status_sweep = time.time()
+                    self.sweep_thinking()
             except Exception as e:
                 self.log(f"status loop error: "
                          f"{scrub(str(e), self.cfg.bot_token)[:160]}")
@@ -870,7 +970,14 @@ class Daemon:
         n = 0
         with self._thinking_lock:
             rids = list(self._thinking)
+        with self._batch_lock:
+            batch_rids = {b.get("rid") for b in self._batches.values()}
         for rid in rids:
+            if self._status_is_delivering(rid):
+                continue  # delivery in flight owns the bubble
+            if rid in batch_rids \
+                    or (self._batch_dir / f"{rid}.json").exists():
+                continue  # batch bubble: request file not written yet
             if self.queue.request_path(rid).exists() \
                     and not self.queue.is_cancelled(rid):
                 continue  # live request: never delete early
@@ -1888,6 +1995,8 @@ class Daemon:
             except OSError as e:
                 self.log(f"delivery progress persist failed {rid}: {e}")
 
+        if is_reply:
+            self._begin_status_delivery(rid)
         try:
             self._deliver_payload(chat_id, data, req, state=st,
                                   persist=persist)
@@ -1905,6 +2014,8 @@ class Daemon:
                 self.log(f"parked {rid} after {st['attempts']} attempts: "
                          f"{scrub(str(e), self.cfg.bot_token)[:160]}")
             else:
+                if is_reply:
+                    self._end_status_delivery(rid)  # back to ACTIVE
                 st["next_try"] = time.time() + min(2 ** st["attempts"], 300)
                 atomic_write(path, data)
                 self.log(f"delivery retry {rid} attempt {st['attempts']}: "

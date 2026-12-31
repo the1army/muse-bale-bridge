@@ -19,6 +19,7 @@ sleep-worker/.wrangler/
 history.jsonl
 thinking.json
 status_cleanup.json
+status_finished.json
 usage_last.json
 voice_prefs.json
 IMPLEMENTATION-REPORT.fa.md

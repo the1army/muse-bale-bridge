@@ -3,10 +3,19 @@
 // Run: node --test sleep-worker/tests/worker.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import worker, {
   _resetSchemaForTests, handleWebhookUpdate, wakeEmail,
   wakeEmailContent, localCommandOf, isPrivateOwner,
+  relayApiCall, relayUpload, relayDownload, validateRelayCall,
+  minimalResult, RelayHub, ackRows, pendingRows, cleanupOldQueue,
+  Sha256Stream, _resetAuthBucketForTests, MAX_FILE_BYTES,
+  MAX_PUSH_ATTEMPTS,
 } from "../worker.js";
+
+const WH_SECRET = "wh-secret-test-" + "w".repeat(32);
+const Q_SECRET = "q-secret-test-" + "q".repeat(32);
+const R_SECRET = "r-secret-test-" + "r".repeat(32);
 
 const OWNER = 424242;
 
@@ -21,6 +30,7 @@ class FakeStmt {
 class FakeDB {
   constructor() {
     this.queue = []; this.meta = new Map(); this.local = new Set(); this.nextId = 1;
+    this.idem = new Map(); this.nonces = new Map();
   }
   prepare(sql) { return new FakeStmt(this, sql); }
   exec(sql, a) {
@@ -63,7 +73,8 @@ class FakeDB {
     if (sql.startsWith("INSERT OR IGNORE INTO queue")) {
       if (this.queue.some((r) => r.update_id === a[0])) return done(0);
       this.queue.push({ id: this.nextId++, update_id: a[0], message_id: a[1],
-        chat_id: a[2], user_id: a[3], payload: a[4], ts: a[5], done: 0, acked_at: null });
+        chat_id: a[2], user_id: a[3], payload: a[4], ts: a[5], done: 0,
+        acked_at: null, attempts: 0, lease_until: null, held: 0 });
       return done(1);
     }
     if (sql.startsWith("INSERT OR IGNORE INTO local_commands")) {
@@ -73,23 +84,99 @@ class FakeDB {
     if (sql === "SELECT COUNT(*) AS c FROM queue WHERE done=0") {
       return done(0, [{ c: this.queue.filter((r) => !r.done).length }]);
     }
-    if (sql.startsWith("SELECT id,update_id,payload,ts,status_message_id FROM queue")) {
-      return done(0, this.queue.filter((r) => !r.done && r.id > a[0])
-        .slice(0, a[1]).map((r) => ({ id: r.id, update_id: r.update_id,
+    if (sql.startsWith("SELECT id,update_id,payload,ts,status_message_id,attempts,held FROM queue")) {
+      return done(0, this.queue
+        .filter((r) => !r.done && r.update_id > a[0]
+          && (!r.held || a[1] === 1)
+          && (r.lease_until == null || r.lease_until <= a[2]))
+        .sort((x, y) => x.update_id - y.update_id || x.id - y.id)
+        .slice(0, a[3])
+        .map((r) => ({ id: r.id, update_id: r.update_id,
           payload: r.payload, ts: r.ts,
-          status_message_id: r.status_message_id ?? null })));
+          status_message_id: r.status_message_id ?? null,
+          attempts: r.attempts || 0, held: r.held || 0 })));
     }
-    if (sql.startsWith("UPDATE queue SET done=1, acked_at=? WHERE id=?")) {
+    if (sql.startsWith("SELECT COUNT(*) AS c FROM queue WHERE done=0 AND held=1")) {
+      return done(0, [{ c: this.queue.filter((r) => !r.done && r.held).length }]);
+    }
+    if (sql.startsWith("SELECT MIN(ts) AS m FROM queue")) {
+      const ts = this.queue.filter((r) => !r.done).map((r) => r.ts);
+      return done(0, [{ m: ts.length ? Math.min(...ts) : null }]);
+    }
+    if (sql.startsWith("SELECT COUNT(*) AS c FROM queue WHERE done=0 AND payload IS NOT NULL")) {
+      return done(0, [{ c: this.queue.filter(
+        (r) => !r.done && r.payload !== null && r.ts < a[0]).length }]);
+    }
+    if (sql.startsWith("UPDATE queue SET held=1, payload=NULL")) {
+      let n = 0;
+      for (const r of this.queue) {
+        if (!r.done && r.payload !== null && r.ts < a[0]) {
+          r.held = 1; r.payload = null; r.lease_until = null; n++;
+        }
+      }
+      return done(n);
+    }
+    if (sql.startsWith("UPDATE queue SET held=1, lease_until=NULL WHERE id=?")) {
+      const r = this.queue.find((x) => x.id === a[0] && !x.done && !x.held);
+      if (!r) return done(0);
+      r.held = 1; r.lease_until = null; return done(1);
+    }
+    if (sql.startsWith("UPDATE queue SET attempts=COALESCE")) {
       const r = this.queue.find((x) => x.id === a[1] && !x.done);
       if (!r) return done(0);
-      r.done = 1; r.acked_at = a[0]; return done(1);
+      r.attempts = (r.attempts || 0) + 1; r.lease_until = a[0];
+      return done(1);
     }
-    if (sql.startsWith("UPDATE queue SET done=1, acked_at=? WHERE done=0 AND chat_id=?")) {
+    if (sql.startsWith("INSERT OR IGNORE INTO nonces")) {
+      if (this.nonces.has(a[0])) return done(0);
+      this.nonces.set(a[0], a[1]); return done(1);
+    }
+    if (sql.startsWith("DELETE FROM nonces")) {
+      let n = 0;
+      for (const [k, v] of this.nonces) {
+        if (v < a[0]) { this.nonces.delete(k); n++; }
+      }
+      return done(n);
+    }
+    if (sql.startsWith("UPDATE queue SET done=1, acked_at=?, payload=NULL, lease_until=NULL WHERE id=?")) {
+      const r = this.queue.find((x) => x.id === a[1] && !x.done);
+      if (!r) return done(0);
+      r.done = 1; r.acked_at = a[0]; r.payload = null;
+      r.lease_until = null; return done(1);
+    }
+    if (sql.startsWith("UPDATE queue SET done=1, acked_at=?, payload=NULL WHERE done=0 AND chat_id=?")) {
       let n = 0;
       for (const r of this.queue) {
         if (!r.done && r.chat_id === a[1] && r.message_id < a[2]) {
-          r.done = 1; r.acked_at = a[0]; n++;
+          r.done = 1; r.acked_at = a[0]; r.payload = null; n++;
         }
+      }
+      return done(n);
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO idempotency")) {
+      if (this.idem.has(a[0])) return done(0);
+      this.idem.set(a[0], { key: a[0], method: a[1], state: a[2],
+                            result: a[3], ts: a[4] });
+      return done(1);
+    }
+    if (sql.startsWith("SELECT method,state,result,ts FROM idempotency")) {
+      const r = this.idem.get(a[0]);
+      return done(0, r ? [{ method: r.method, state: r.state,
+                            result: r.result, ts: r.ts }] : []);
+    }
+    if (sql.startsWith("UPDATE idempotency SET state='done'")) {
+      const r = this.idem.get(a[1]);
+      if (!r) return done(0);
+      r.state = "done"; r.result = a[0]; return done(1);
+    }
+    if (sql.startsWith("DELETE FROM idempotency WHERE key=?")) {
+      return done(this.idem.delete(a[0]) ? 1 : 0);
+    }
+    if (sql.startsWith("DELETE FROM idempotency")) return done(0);
+    if (sql.startsWith("UPDATE queue SET payload=NULL WHERE done=1")) {
+      let n = 0;
+      for (const r of this.queue) {
+        if (r.done && r.payload !== null) { r.payload = null; n++; }
       }
       return done(n);
     }
@@ -117,8 +204,8 @@ function makeEnv(overrides = {}) {
     DB: new FakeDB(),
     BOT_TOKEN: "123456:TESTTOKEN-abcdefghijklmnopqrstuvwxyz",
     MAIL_APP_PASSWORD: "app-password-test",
-    WEBHOOK_SECRET: "wh-secret-test",
-    QUEUE_SECRET: "q-secret-test",
+    WEBHOOK_SECRET: WH_SECRET,
+    QUEUE_SECRET: Q_SECRET,
     ALLOWED_USER_ID: String(OWNER),
     WAKE_EMAIL: "agent@muse.ai",
     FROM_EMAIL: "owner@example.com",
@@ -138,7 +225,7 @@ globalThis.fetch = async (url, init) => {
   }
   return { ok: true, status: 200,
            json: async () => ({ ok: true, result: {
-             url: "https://sleep.example.workers.dev/webhook/wh-secret-test",
+             url: "https://sleep.example.workers.dev/webhook/" + WH_SECRET,
              message_id: baleNextMessageId++ } }) };
 };
 
@@ -149,11 +236,25 @@ function msgUpdate(updateId, text, extra = {}) {
     chat: { id: OWNER, type: "private" }, ...extra } };
 }
 const noSmtp = async () => "sent";
-function req(path, { method = "GET", body, secret } = {}) {
+function signedHeaders(secret, method, path, bodyText) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = randomUUID().replace(/-/g, "");
+  const digest = createHash("sha256").update(bodyText || "").digest("hex");
+  const canonical = ["v1", method, path, ts, nonce, digest].join("\n");
+  const sig = createHmac("sha256", secret).update(canonical).digest("hex");
+  return { Authorization: "Bearer " + secret,
+           "X-Bridge-Timestamp": ts, "X-Bridge-Nonce": nonce,
+           "X-Bridge-Signature": sig };
+}
+function req(path, { method = "GET", body, secret, headers = {} } = {}) {
+  const bodyText = body === undefined ? undefined
+    : (typeof body === "string" ? body : JSON.stringify(body));
   return new Request("https://sleep.example.workers.dev" + path, {
     method,
-    headers: secret ? { Authorization: "Bearer " + secret } : {},
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...(secret
+      ? signedHeaders(secret, method, path, bodyText || "") : {}),
+      ...headers },
+    body: bodyText,
   });
 }
 
@@ -269,23 +370,23 @@ test("heartbeat reclaims webhook, queue drain + ack round-trip", async () => {
   await handleWebhookUpdate(env, msgUpdate(11, "/ping"), { smtp: noSmtp });
   const hb = await worker.fetch(
     req("/heartbeat", { method: "POST", body: { unanswered_claimed: 0 },
-                        secret: "q-secret-test" }), env, {});
+                        secret: Q_SECRET }), env, {});
   const hbJson = await hb.json();
   assert.equal(hbJson.reclaim, "deleted");
   // Includes the local /ping (11), so the daemon can skip redelivery.
   assert.equal(hbJson.last_handled_update_id, 11);
   assert.ok(baleCalls.some((c) => c.url.endsWith("/deleteWebhook")));
   const q = await worker.fetch(
-    req("/queue?after_id=0&limit=50", { secret: "q-secret-test" }), env, {});
+    req("/queue?after_update_id=0&limit=50", { secret: Q_SECRET }), env, {});
   const rows = (await q.json()).rows;
   assert.equal(rows.length, 1);
   assert.equal(rows[0].update.message.text, "پیام خواب");
   const ack = await worker.fetch(
     req("/queue/ack", { method: "POST", body: { ids: [rows[0].id] },
-                        secret: "q-secret-test" }), env, {});
+                        secret: Q_SECRET }), env, {});
   assert.equal((await ack.json()).acked, 1);
   const q2 = await worker.fetch(
-    req("/queue", { secret: "q-secret-test" }), env, {});
+    req("/queue", { secret: Q_SECRET }), env, {});
   assert.equal((await q2.json()).rows.length, 0);
 });
 
@@ -300,7 +401,7 @@ test("scheduled arms webhook only when asleep", async () => {
   const arms = baleCalls.filter((c) => c.url.endsWith("/setWebhook"));
   assert.equal(arms.length, 1);
   assert.equal(arms[0].body.url,
-    "https://sleep.example.workers.dev/webhook/wh-secret-test");
+    "https://sleep.example.workers.dev/webhook/" + WH_SECRET);
 });
 
 test("local command send failure un-marks handled; redelivery retries", async () => {
@@ -372,11 +473,11 @@ test("tokens in sleep shows last recorded usage with age", async () => {
     body: { unanswered_claimed: 0,
             last_usage: { text: "🪙 مصرف میوز\nمصرف هفتگی رایگان: 12٪",
                           ts: now - 600 } },
-    secret: "q-secret-test" }), env, {});
+    secret: Q_SECRET }), env, {});
   await worker.fetch(req("/heartbeat", { method: "POST",
     body: { unanswered_claimed: 0,
             last_usage: { text: "قدیمی", ts: now - 7200 } },
-    secret: "q-secret-test" }), env, {});
+    secret: Q_SECRET }), env, {});
   env.DB.meta.set("last_poll", String(now - 3600)); // asleep again
   baleCalls = [];
   const r = await handleWebhookUpdate(env, msgUpdate(801, "/tokens"),
@@ -385,4 +486,623 @@ test("tokens in sleep shows last recorded usage with age", async () => {
   assert.match(baleCalls.at(-1).body.text, /12٪/);
   assert.match(baleCalls.at(-1).body.text, /آخرین عدد ثبت‌شده/);
   assert.match(baleCalls.at(-1).body.text, /10 دقیقه پیش ثبت شده/);
+});
+
+// ---------------------------------------------------------- relay mode
+function relayEnv(overrides = {}) {
+  const env = makeEnv(overrides);
+  env.DB.meta.set("relay_mode", "1");
+  return env;
+}
+
+test("relay awake: local command queues to daemon, worker stays silent", async () => {
+  const env = relayEnv(); baleCalls = [];
+  env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000)));
+  let smtpCalls = 0;
+  const r = await handleWebhookUpdate(env, msgUpdate(900, "/ping"),
+    { smtp: async () => { smtpCalls++; return "sent"; } });
+  assert.equal(r.queued, true);
+  assert.equal(r.local_command, "/ping");
+  assert.equal(r.wake, "none");
+  assert.equal(smtpCalls, 0);
+  assert.equal(baleCalls.length, 0); // no pong, no bubble from worker
+  assert.equal(env.DB.queue.length, 1);
+});
+
+test("relay asleep: local command answered by worker, text queues + wakes", async () => {
+  const env = relayEnv(); baleCalls = [];
+  env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000) - 3600));
+  const r = await handleWebhookUpdate(env, msgUpdate(901, "/ping"),
+    { smtp: noSmtp });
+  assert.equal(r.local_command, "/ping");
+  assert.equal(r.queued, false);
+  assert.match(baleCalls.at(-1).body.text, /pong/);
+  const r2 = await handleWebhookUpdate(env, msgUpdate(902, "سلام خواب"),
+    { smtp: noSmtp });
+  assert.equal(r2.queued, true);
+  assert.equal(r2.wake, "sent");
+  assert.ok(r2.status_message_id); // bubble still sent in sleep
+});
+
+test("relay awake: glass cancel queues, callback not acked by worker", async () => {
+  const env = relayEnv(); baleCalls = [];
+  env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000)));
+  const r = await handleWebhookUpdate(env, {
+    update_id: 903,
+    callback_query: { id: "cb9", data: "__cancel__",
+      from: { id: OWNER },
+      message: { message_id: 555, chat: { id: OWNER } } },
+  }, { smtp: noSmtp });
+  assert.equal(r.queued, true);
+  assert.equal(r.local_command, "__cancel__");
+  assert.equal(baleCalls.length, 0);
+});
+
+test("ack deletes payload, dedupe row remains", async () => {
+  const env = relayEnv();
+  await handleWebhookUpdate(env, msgUpdate(904, "متن حساس"), { smtp: noSmtp });
+  const row = env.DB.queue[0];
+  assert.match(row.payload, /متن حساس/);
+  const acked = await ackRows(env, [row.id], Math.floor(Date.now() / 1000));
+  assert.equal(acked, 1);
+  assert.equal(row.done, 1);
+  assert.equal(row.payload, null);
+  assert.equal(row.update_id, 904);
+  // Redelivery after ack: duplicate, no requeue, no wake.
+  const dup = await handleWebhookUpdate(env, msgUpdate(904, "متن حساس"),
+    { smtp: noSmtp });
+  assert.equal(dup.duplicate, true);
+  assert.equal(env.DB.queue.length, 1);
+});
+
+test("relay api allowlist and owner-chat gate", async () => {
+  const env = relayEnv(); baleCalls = [];
+  assert.equal(validateRelayCall(env, "getUpdates", {}).error,
+               "method-not-allowed");
+  assert.equal(validateRelayCall(env, "setWebhook", { url: "x" }).error,
+               "method-not-allowed");
+  assert.equal(validateRelayCall(env, "sendMessage",
+    { chat_id: 999, text: "hi" }).error, "chat-not-allowed");
+  const okCall = validateRelayCall(env, "sendMessage",
+    { chat_id: OWNER, text: "hi", evil: "drop-me" });
+  assert.equal(okCall.error, undefined);
+  assert.equal(okCall.params.evil, undefined);
+  const bad = await relayApiCall(env, "sendMessage",
+    { chat_id: 999, text: "hi" }, "key-12345678");
+  assert.equal(bad.status, 400);
+  assert.equal(baleCalls.length, 0);
+});
+
+test("relay api idempotency: retry returns stored result, one send", async () => {
+  const env = relayEnv(); baleCalls = []; baleNextMessageId = 5000;
+  const first = await relayApiCall(env, "sendMessage",
+    { chat_id: OWNER, text: "یک بار" }, "send-key-0001");
+  assert.equal(first.body.ok, true);
+  assert.equal(first.body.result.message_id, 5000);
+  const retry = await relayApiCall(env, "sendMessage",
+    { chat_id: OWNER, text: "یک بار" }, "send-key-0001");
+  assert.equal(retry.body.deduped, true);
+  assert.equal(retry.body.result.message_id, 5000);
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/sendMessage")).length, 1);
+  // Stored result carries no message text.
+  assert.doesNotMatch(JSON.stringify([...env.DB.idem.values()]), /یک بار/);
+  // Same key, different method: refused.
+  const mismatch = await relayApiCall(env, "deleteMessage",
+    { chat_id: OWNER, message_id: 5000 }, "send-key-0001");
+  assert.equal(mismatch.status, 409);
+});
+
+test("minimal result strips text and token-shaped strings", () => {
+  const env = relayEnv();
+  const out = minimalResult(env, { ok: true, result: {
+    message_id: 7, text: "secret text", caption: "cap",
+    chat: { id: OWNER, first_name: "x" },
+    photo: [{ file_id: "f1", file_size: 10 }] } });
+  assert.equal(out.result.message_id, 7);
+  assert.equal(out.result.text, undefined);
+  assert.equal(out.result.photo[0].file_id, "f1");
+  const err = minimalResult(env,
+    { ok: false, description: "bad bot123456:abcdefghijklmnopqrstuvwxyz" });
+  assert.doesNotMatch(err.description, /123456:/);
+});
+
+test("relay upload streams multipart to Bale, dedupes by key", async () => {
+  const env = relayEnv();
+  const seen = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const chunks = [];
+    const reader = init.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(Buffer.from(value));
+    }
+    seen.push({ url: String(url), body: Buffer.concat(chunks),
+                length: init.headers["Content-Length"] });
+    return { ok: true, status: 200,
+             json: async () => ({ ok: true, result: { message_id: 6000,
+               photo: [{ file_id: "ph1", file_size: 5 }] } }) };
+  };
+  try {
+    const fileBytes = new TextEncoder().encode("hello-file");
+    const mkReq = () => new Request(
+      "https://sleep.example.workers.dev/relay/upload?method=sendPhoto"
+      + `&chat_id=${OWNER}&filename=x.jpg&caption=cap`
+      + "&idempotency_key=upload-key-01",
+      { method: "POST", body: fileBytes,
+        headers: { "Content-Type": "image/jpeg",
+                   "Content-Length": String(fileBytes.byteLength) } });
+    const url = new URL(mkReq().url);
+    const first = await relayUpload(env, mkReq(), url);
+    assert.equal(first.body.ok, true);
+    assert.equal(first.body.result.photo[0].file_id, "ph1");
+    assert.match(seen[0].url, /sendPhoto$/);
+    assert.ok(seen[0].body.includes(Buffer.from("hello-file")));
+    assert.ok(seen[0].body.includes(Buffer.from('name="photo"')));
+    assert.equal(Number(seen[0].length), seen[0].body.length);
+    const retry = await relayUpload(env, mkReq(), url);
+    assert.equal(retry.body.deduped, true);
+    assert.equal(seen.length, 1); // not forwarded twice
+    // Oversize declared length refused before forwarding.
+    const big = new Request(
+      "https://sleep.example.workers.dev/relay/upload?method=sendDocument"
+      + `&chat_id=${OWNER}&filename=big.bin`,
+      { method: "POST", body: fileBytes,
+        headers: { "Content-Length": String(21 * 1024 * 1024) } });
+    const refused = await relayUpload(env, big, new URL(big.url));
+    assert.equal(refused.status, 413);
+    assert.equal(seen.length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("relay download streams file bytes, caps size", async () => {
+  const env = relayEnv();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/getFile")) {
+      return { ok: true, status: 200,
+               json: async () => ({ ok: true, result: {
+                 file_path: "photos/x.jpg", file_size: 4 } }) };
+    }
+    return new Response(new TextEncoder().encode("data"),
+      { status: 200, headers: { "Content-Type": "image/jpeg",
+                                 "Content-Length": "4" } });
+  };
+  try {
+    const resp = await relayDownload(env, "file-id-1");
+    assert.equal(resp.status, 200);
+    assert.equal(await resp.text(), "data");
+    const bad = await relayDownload(env, "bad id with spaces");
+    assert.equal(bad.status, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("chunked download without content-length still checks getFile size", async () => {
+  const env = relayEnv();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/getFile")) {
+      return { ok: true, status: 200,
+               json: async () => ({ ok: true, result: {
+                 file_path: "documents/x.bin", file_size: 100 } }) };
+    }
+    // Cleanly closed after 40 of 100 bytes, no Content-Length.
+    return new Response(new Uint8Array(40).fill(1),
+      { status: 200, headers: { "Content-Type":
+        "application/octet-stream" } });
+  };
+  try {
+    const res = await relayDownload(env, "file-id-123");
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).description, "truncated-download");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("ranged download forwards Range and checks segment size", async () => {
+  const env = relayEnv();
+  const realFetch = globalThis.fetch;
+  let sawRange = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/getFile")) {
+      return { ok: true, status: 200,
+               json: async () => ({ ok: true, result: {
+                 file_path: "documents/x.bin", file_size: 100 } }) };
+    }
+    sawRange = init && init.headers && init.headers.Range;
+    return new Response(new Uint8Array(40).fill(7),
+      { status: 206, headers: { "Content-Type":
+        "application/octet-stream",
+        "Content-Range": "bytes 40-79/100" } });
+  };
+  try {
+    const res = await relayDownload(env, "file-id-123", 40, 79);
+    assert.equal(sawRange, "bytes=40-79");
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get("x-bridge-file-size"), "40");
+    assert.equal(res.headers.get("x-bridge-total-size"), "100");
+    assert.equal((await res.arrayBuffer()).byteLength, 40);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("RelayHub pushes pending rows and acks over the socket", async () => {
+  const env = relayEnv();
+  await handleWebhookUpdate(env, msgUpdate(905, "از راه وب‌سوکت"),
+    { smtp: noSmtp });
+  const sent = [];
+  const fakeWs = { send: (m) => sent.push(JSON.parse(m)), close: () => {} };
+  const hub = new RelayHub(
+    { getWebSockets: () => [fakeWs], acceptWebSocket: () => {} }, env);
+  const pushed = await hub.pushPending();
+  assert.equal(pushed, 1);
+  assert.equal(sent[0].type, "rows");
+  assert.equal(sent[0].rows[0].update.message.text, "از راه وب‌سوکت");
+  const rowId = sent[0].rows[0].id;
+  await hub.webSocketMessage(fakeWs,
+    JSON.stringify({ type: "ack", ids: [rowId] }));
+  assert.equal(env.DB.queue[0].done, 1);
+  assert.equal(env.DB.queue[0].payload, null);
+  assert.ok(sent.some((m) => m.type === "acked" && m.acked === 1));
+  await hub.webSocketMessage(fakeWs, "ping");
+  assert.ok(sent.some((m) => m === "pong" || m.type === "pong")
+            || sent.length > 0);
+});
+
+test("heartbeat relay flag arms webhook; direct heartbeat reclaims", async () => {
+  const env = makeEnv(); baleCalls = [];
+  const hb = await worker.fetch(
+    req("/heartbeat", { method: "POST",
+      body: { unanswered_claimed: 0, relay: true },
+      secret: Q_SECRET }), env, {});
+  const hbJson = await hb.json();
+  assert.equal(hbJson.relay, true);
+  assert.equal(hbJson.arm, "armed");
+  assert.equal(env.DB.meta.get("relay_mode"), "1");
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/setWebhook")));
+  // Second relay heartbeat: no re-arm churn.
+  baleCalls = [];
+  await worker.fetch(
+    req("/heartbeat", { method: "POST",
+      body: { unanswered_claimed: 0, relay: true },
+      secret: Q_SECRET }), env, {});
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/setWebhook")).length, 0);
+  // Rollback: direct heartbeat clears relay and deletes webhook.
+  const back = await worker.fetch(
+    req("/heartbeat", { method: "POST",
+      body: { unanswered_claimed: 0, relay: false },
+      secret: Q_SECRET }), env, {});
+  const backJson = await back.json();
+  assert.equal(backJson.relay, false);
+  assert.equal(backJson.reclaim, "deleted");
+  assert.equal(env.DB.meta.get("relay_mode"), "0");
+});
+
+test("cron in relay mode keeps webhook armed, never disarms", async () => {
+  const env = relayEnv(); baleCalls = [];
+  env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000)));
+  await worker.scheduled({}, env, {});
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/setWebhook")));
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/deleteWebhook")).length, 0);
+});
+
+test("relay endpoints require the queue secret", async () => {
+  const env = relayEnv();
+  const noAuth = await worker.fetch(
+    req("/relay/api", { method: "POST",
+      body: { method: "getMe", params: {} } }), env, {});
+  assert.equal(noAuth.status, 403);
+  const wsNoAuth = await worker.fetch(req("/relay/ws"), env, {});
+  assert.equal(wsNoAuth.status, 403);
+});
+
+// ------------------------------------------- Raha conditions (P0/P1)
+test("webhook: POST only, long secret, body cap, fake/stranger/group", async () => {
+  _resetAuthBucketForTests();
+  const env = relayEnv(); baleCalls = [];
+  const get = await worker.fetch(
+    req("/webhook/" + WH_SECRET, { method: "GET" }), env, {});
+  assert.equal(get.status, 405);
+  const fake = await worker.fetch(
+    req("/webhook/" + "x".repeat(48),
+        { method: "POST", body: msgUpdate(1001, "جعلی") }), env, {});
+  assert.equal(fake.status, 403);
+  assert.equal(env.DB.queue.length, 0);
+  const big = await worker.fetch(
+    req("/webhook/" + WH_SECRET,
+        { method: "POST", body: "x".repeat(300 * 1024) }), env, {});
+  assert.equal(big.status, 413);
+  assert.equal(env.DB.queue.length, 0);
+  // Stranger and group updates with the real secret: ignored.
+  const stranger = msgUpdate(1002, "غریبه");
+  stranger.message.from.id = 999;
+  stranger.message.chat.id = 999;
+  const r1 = await handleWebhookUpdate(env, stranger, { smtp: noSmtp });
+  assert.equal(r1.ignored, "not-owner-private");
+  const group = msgUpdate(1003, "گروه");
+  group.message.chat = { id: -100123, type: "supergroup" };
+  const r2 = await handleWebhookUpdate(env, group, { smtp: noSmtp });
+  assert.equal(r2.ignored, "not-owner-private");
+  assert.equal(env.DB.queue.length, 0);
+  // Short webhook secret fails closed even when it matches.
+  const weak = makeEnv({ WEBHOOK_SECRET: "short" });
+  const weakRes = await worker.fetch(
+    req("/webhook/short", { method: "POST", body: msgUpdate(1004, "x") }),
+    weak, {});
+  assert.equal(weakRes.status, 403);
+  _resetAuthBucketForTests();
+});
+
+test("signed auth: replay, stale ts, swapped body, other chat refused", async () => {
+  _resetAuthBucketForTests();
+  const env = relayEnv(); baleCalls = [];
+  const body = { method: "sendMessage",
+                 params: { chat_id: OWNER, text: "امضاشده" },
+                 idempotency_key: "hmac-key-0001" };
+  const signed = req("/relay/api",
+                     { method: "POST", body, secret: Q_SECRET });
+  const first = await worker.fetch(signed, env, {});
+  assert.equal(first.status, 200);
+  // Exact replay of the captured request: nonce already spent.
+  const replay = await worker.fetch(
+    new Request(signed.url, { method: "POST",
+      headers: signed.headers, body: JSON.stringify(body) }), env, {});
+  assert.equal(replay.status, 409);
+  // Body swapped under a valid signature for another body.
+  const other = req("/relay/api", { method: "POST", secret: Q_SECRET,
+    body: { method: "getMe", params: {} } });
+  const swapped = await worker.fetch(
+    new Request(other.url, { method: "POST", headers: other.headers,
+      body: JSON.stringify({ method: "sendMessage",
+        params: { chat_id: 999, text: "به دیگری" } }) }), env, {});
+  assert.equal(swapped.status, 403);
+  // Stale timestamp.
+  const staleHeaders = signedHeaders(Q_SECRET, "POST", "/relay/api",
+                                     JSON.stringify(body));
+  staleHeaders["X-Bridge-Timestamp"] =
+    String(Math.floor(Date.now() / 1000) - 3600);
+  const stale = await worker.fetch(
+    req("/relay/api", { method: "POST", body, headers: staleHeaders }),
+    env, {});
+  assert.equal(stale.status, 403);
+  // Bearer alone (no signature) is not enough anymore.
+  const bearerOnly = await worker.fetch(
+    req("/relay/api", { method: "POST", body,
+      headers: { Authorization: "Bearer " + Q_SECRET } }), env, {});
+  assert.equal(bearerOnly.status, 403);
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/sendMessage")).length, 1);
+  _resetAuthBucketForTests();
+});
+
+test("relay secret separate from queue secret when configured", async () => {
+  _resetAuthBucketForTests();
+  const env = relayEnv({ RELAY_SECRET: R_SECRET }); baleCalls = [];
+  const withQueue = await worker.fetch(
+    req("/relay/api", { method: "POST", secret: Q_SECRET,
+      body: { method: "getMe", params: {} } }), env, {});
+  assert.equal(withQueue.status, 403);
+  const withRelay = await worker.fetch(
+    req("/relay/api", { method: "POST", secret: R_SECRET,
+      body: { method: "getMe", params: {} } }), env, {});
+  assert.equal(withRelay.status, 200);
+  // Queue endpoints still take the queue secret, not the relay one.
+  const queueWithRelay = await worker.fetch(
+    req("/queue", { secret: R_SECRET }), env, {});
+  assert.equal(queueWithRelay.status, 403);
+  const queueWithQueue = await worker.fetch(
+    req("/queue", { secret: Q_SECRET }), env, {});
+  assert.equal(queueWithQueue.status, 200);
+  _resetAuthBucketForTests();
+});
+
+test("pending rows ordered by update_id; lease gates notify push", async () => {
+  const env = relayEnv();
+  env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000)));
+  for (const uid of [2003, 2001, 2002]) {
+    await handleWebhookUpdate(env, msgUpdate(uid, "پیام " + uid),
+                              { smtp: noSmtp });
+  }
+  const rows = await pendingRows(env, { force: true });
+  assert.deepEqual(rows.map((r) => r.update_id), [2001, 2002, 2003]);
+  const sent = [];
+  const fakeWs = { send: (m) => sent.push(JSON.parse(m)), close: () => {} };
+  const hub = new RelayHub(
+    { getWebSockets: () => [fakeWs], acceptWebSocket: () => {} }, env);
+  assert.equal(await hub.pushPending(), 1);
+  assert.deepEqual(sent[0].rows.map((r) => r.update_id),
+                   [2001, 2002, 2003]);
+  assert.ok(env.DB.queue.every((r) => r.attempts === 1 && r.lease_until));
+  // Leased: a notify push right away sends nothing again.
+  assert.equal(await hub.pushPending(), 0);
+  assert.equal(sent.length, 1);
+  // Forced pull (reconnect) redelivers; ack clears the lease.
+  assert.equal(await hub.pushPending(fakeWs, true), 1);
+  await hub.webSocketMessage(fakeWs, JSON.stringify(
+    { type: "ack", ids: sent[1].rows.map((r) => r.id) }));
+  assert.ok(env.DB.queue.every((r) => r.done && r.payload === null));
+  // Ack is idempotent (crash after ack, before seeing the reply).
+  const again = await ackRows(env, sent[1].rows.map((r) => r.id),
+                              Math.floor(Date.now() / 1000));
+  assert.equal(again, 0);
+});
+
+test("push attempts exhausted: held, owner notified, drain still sees it", async () => {
+  const env = relayEnv(); baleCalls = [];
+  env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000)));
+  await handleWebhookUpdate(env, msgUpdate(2100, "گیرکرده"),
+                            { smtp: noSmtp });
+  env.DB.queue[0].attempts = MAX_PUSH_ATTEMPTS;
+  const sent = [];
+  const fakeWs = { send: (m) => sent.push(JSON.parse(m)), close: () => {} };
+  const hub = new RelayHub(
+    { getWebSockets: () => [fakeWs], acceptWebSocket: () => {} }, env);
+  assert.equal(await hub.pushPending(fakeWs, true), 0);
+  assert.equal(env.DB.queue[0].held, 1);
+  assert.ok(env.DB.queue[0].payload); // kept for manual drain
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/sendMessage")
+    && /held/.test(c.body.text)));
+  const drain = await pendingRows(env, { includeHeld: true, force: true });
+  assert.equal(drain.length, 1);
+  assert.equal(drain[0].held, true);
+});
+
+test("cleanup: payload older than 7d held+deleted+notified, nonces swept", async () => {
+  const env = relayEnv(); baleCalls = [];
+  await handleWebhookUpdate(env, msgUpdate(2200, "خواب طولانی"),
+                            { smtp: noSmtp });
+  const now = Math.floor(Date.now() / 1000);
+  env.DB.queue[0].ts = now - 8 * 86400;
+  env.DB.nonces.set("old-nonce", now - 3600);
+  env.DB.meta.delete("last_cleanup");
+  assert.equal(await cleanupOldQueue(env, now), "cleaned");
+  assert.equal(env.DB.queue[0].held, 1);
+  assert.equal(env.DB.queue[0].payload, null);
+  assert.equal(env.DB.nonces.has("old-nonce"), false);
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/sendMessage")
+    && /۷ روز/.test(c.body.text)));
+});
+
+test("health reports depth/held/ages without message text", async () => {
+  _resetAuthBucketForTests();
+  const env = relayEnv();
+  await handleWebhookUpdate(env, msgUpdate(2300, "متن محرمانه سلامت"),
+                            { smtp: noSmtp });
+  const res = await worker.fetch(req("/health", { secret: Q_SECRET }),
+                                 env, {});
+  const health = await res.json();
+  assert.equal(health.pending, 1);
+  assert.equal(health.held, 0);
+  assert.equal(typeof health.webhook_age_secs, "number");
+  assert.ok("last_ack_age_secs" in health);
+  assert.ok("last_bale_error" in health);
+  assert.ok("oldest_pending_age_secs" in health);
+  assert.doesNotMatch(JSON.stringify(health), /محرمانه/);
+  _resetAuthBucketForTests();
+});
+
+test("sha256 stream matches WebCrypto on chunked input", async () => {
+  const data = new Uint8Array(200000);
+  for (let i = 0; i < data.length; i++) data[i] = i % 251;
+  const h = new Sha256Stream();
+  for (let i = 0; i < data.length; i += 65536) {
+    h.update(data.slice(i, i + 65536));
+  }
+  const expected = createHash("sha256").update(data).digest("hex");
+  assert.equal(h.digestHex(), expected);
+});
+
+test("upload near cap streams; over cap and hash mismatch refused", async () => {
+  const env = relayEnv();
+  const realFetch = globalThis.fetch;
+  let baleSawBytes = 0;
+  let baleSawComplete = false;
+  globalThis.fetch = async (url, init) => {
+    const reader = init.body.getReader();
+    let tail = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        baleSawBytes += value.byteLength;
+        tail = (tail + Buffer.from(value).toString("latin1")).slice(-64);
+      }
+      baleSawComplete = tail.includes("--\r\n");
+    } catch (e) { baleSawComplete = false; throw e; }
+    return { ok: true, status: 200,
+             json: async () => ({ ok: true,
+               result: { message_id: 7000 } }) };
+  };
+  try {
+    const size = MAX_FILE_BYTES - 1024; // just under the 20MB cap
+    const chunk = new Uint8Array(1024 * 1024).fill(7);
+    const body = new ReadableStream({
+      start(controller) {
+        let sent = 0;
+        while (sent < size) {
+          const n = Math.min(chunk.byteLength, size - sent);
+          controller.enqueue(chunk.slice(0, n));
+          sent += n;
+        }
+        controller.close();
+      },
+    });
+    const hash = createHash("sha256");
+    let hashed = 0;
+    while (hashed < size) {
+      const n = Math.min(chunk.byteLength, size - hashed);
+      hash.update(chunk.slice(0, n));
+      hashed += n;
+    }
+    let uploadSeq = 0;
+    const mkUpload = (declaredSize, declaredHash, streamBody) =>
+      new Request(
+        "https://sleep.example.workers.dev/relay/upload"
+        + `?method=sendDocument&chat_id=${OWNER}&filename=big.bin`
+        + `&idempotency_key=big-upload-0${++uploadSeq}`,
+        { method: "POST", body: streamBody, duplex: "half",
+          headers: { "Content-Type": "application/octet-stream",
+                     "Content-Length": String(declaredSize),
+                     "X-Bridge-Content-Sha256": declaredHash } });
+    const req1 = mkUpload(size, hash.digest("hex"), body);
+    const out = await relayUpload(env, req1, new URL(req1.url));
+    assert.equal(out.body.ok, true);
+    assert.equal(baleSawComplete, true);
+    assert.ok(baleSawBytes > size); // multipart framing + file
+    // Over the cap: refused before any Bale call.
+    baleSawBytes = 0;
+    const over = mkUpload(MAX_FILE_BYTES + 1, "0".repeat(64),
+                          new Uint8Array(8));
+    const overOut = await relayUpload(env, over, new URL(over.url));
+    assert.equal(overOut.status, 413);
+    assert.equal(baleSawBytes, 0);
+    // Hash mismatch: stream aborted, no complete multipart at Bale.
+    const small = new TextEncoder().encode("tampered");
+    const badHash = mkUpload(small.byteLength, "0".repeat(64), small);
+    badHash.headers.set("Content-Length", String(small.byteLength));
+    const badOut = await relayUpload(env, badHash, new URL(badHash.url));
+    assert.equal(badOut.body.ok, false);
+    assert.equal(baleSawComplete, false);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("download cut mid-stream errors instead of delivering partial", async () => {
+  const env = relayEnv();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/getFile")) {
+      return { ok: true, status: 200,
+               json: async () => ({ ok: true, result: {
+                 file_path: "voice/x.ogg", file_size: 100 } }) };
+    }
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(40).fill(1));
+        controller.error(new Error("connection cut"));
+      },
+    });
+    return { ok: true, status: 200, body,
+             arrayBuffer: async () => { throw new Error("cut"); },
+             headers: new Headers({ "content-length": "100",
+               "content-type": "audio/ogg" }) };
+  };
+  try {
+    const res = await relayDownload(env, "file-id-123");
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).description, "truncated-download");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

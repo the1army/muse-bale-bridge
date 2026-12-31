@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from bridge.bale import BaleClient  # noqa: E402
+from bridge.relay import make_client  # noqa: E402
 from bridge.config import load_config  # noqa: E402
 from bridge.textutil import split_text, truncate_caption  # noqa: E402
 
@@ -122,9 +122,9 @@ def main(argv: list[str] | None = None) -> int:
 
         write_state()
 
-        client = BaleClient(
-            cfg.bot_token,
-            max_upload_bytes=cfg.max_upload_mb * 1024 * 1024)
+        # Direct or relay transport, per config; in relay mode this
+        # never touches tapi.bale.ai or the bot token.
+        client = make_client(cfg)
         result: dict = {"ok": False}
         chunks_sent = 0
         try:

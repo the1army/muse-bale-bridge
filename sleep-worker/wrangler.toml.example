@@ -22,12 +22,25 @@ binding = "DB"
 database_name = "muse-bale-queue"
 database_id = "PASTE-D1-UUID-HERE"
 
+# Relay mode (optional, relay_enabled in config.json): the daemon
+# holds a WebSocket to this Durable Object and all Bale traffic goes
+# through the Worker. Direct mode works without it, but deploying
+# the binding once keeps both modes one heartbeat apart.
+[[durable_objects.bindings]]
+name = "RELAY_HUB"
+class_name = "RelayHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayHub"]
+
 # Secrets are NOT written here. Set them in the Cloudflare dashboard
 # (Workers > Settings > Variables and Secrets, type Secret) or with:
 #   wrangler secret put BOT_TOKEN
 #   wrangler secret put MAIL_APP_PASSWORD
 #   wrangler secret put WEBHOOK_SECRET
 #   wrangler secret put QUEUE_SECRET
-# WEBHOOK_SECRET / QUEUE_SECRET values come from the local
+#   wrangler secret put RELAY_SECRET   # optional, relay endpoints
+# WEBHOOK_SECRET / QUEUE_SECRET / RELAY_SECRET values come from the local
 # secrets.local.json (bridge.sleep_sync --gen-secrets); copy them in
 # the dashboard yourself, never through chat.

@@ -42,6 +42,7 @@ from .interactions import (context_note,
                            extract_forward_context, extract_reply_context,
                            normalize_inline_keyboard, user_brief)
 from .queue import FileQueue, atomic_write, load_json, now_iso
+from .relay import RelaySyncThread, make_client
 from .sleep_sync import DrainedIds, SleepSyncThread
 from .textutil import rtl_wrap, split_text, truncate_caption
 from .transcribe import enrich_request
@@ -244,9 +245,9 @@ class Daemon:
         self.heartbeat_path = self.base / "heartbeat"
         self._log_lock = threading.Lock()
         self._stop = threading.Event()
-        self.client = client or BaleClient(
-            cfg.bot_token, log=self.log,
-            max_upload_bytes=cfg.max_upload_mb * 1024 * 1024)
+        # Relay mode: RelayClient (Worker only, no bot token, no
+        # direct tapi.bale.ai). Direct mode: BaleClient long-poll.
+        self.client = client or make_client(cfg, log=self.log)
         # Thinking placeholders persist across restarts (thinking.json,
         # atomic 0600) so an orphan bubble is swept, never left hanging.
         self._thinking_path = self.base / "thinking.json"
@@ -294,6 +295,8 @@ class Daemon:
         self._sleep_drained = DrainedIds(cfg.queue_path) \
             if cfg.sleep_wake_enabled else None
         self._sleep_thread: SleepSyncThread | None = None
+        self._relay_thread: RelaySyncThread | None = None
+        self._relay_failures: dict[int, int] = {}
 
     # -- logging / heartbeat ---------------------------------------------
     def log(self, msg: str) -> None:
@@ -1299,7 +1302,17 @@ class Daemon:
                                    reply_markup={"inline_keyboard": rows}))
 
     def ping_text(self) -> str:
-        """Same reply as the first bridge: awake state + heartbeat age."""
+        """Same reply as the first bridge: awake state + heartbeat age.
+        In relay mode the age is the WebSocket connection age."""
+        if self.cfg.relay_enabled:
+            connected_at = (self._relay_thread.last_connected_at
+                            if self._relay_thread is not None
+                            and self._relay_thread.connected else None)
+            age = (int(time.time() - connected_at)
+                   if connected_at else None)
+            age_text = "نامشخص" if age is None else f"{age} ثانیه"
+            return (f"🏓 pong — {'بیدارم' if age is not None else 'خوابم'} "
+                    f"(واسطه Cloudflare، سن اتصال: {age_text})")
         age = (int(time.time() - self._last_poll_ok)
                if self._last_poll_ok else None)
         awake = age is not None and age < 45
@@ -1312,6 +1325,10 @@ class Daemon:
         up = int(time.time() - self.started_at)
         mode = (f"multi-user ({len(self.cfg.allowed_user_ids)} users)"
                 if self.cfg.multi_user else "single-user")
+        if self.cfg.relay_enabled:
+            ws = ("متصل" if self._relay_thread is not None
+                  and self._relay_thread.connected else "قطع")
+            mode += f"، واسطه Cloudflare (WebSocket: {ws})"
         return (f"پل بله OK ({mode}). در صف: {q}، جواب‌های منتظر: {r}، "
                 f"ادعاهای فعال: {self.queue.active_claims(self.cfg.claim_lease_seconds)}، "
                 f"آپ‌تایم: {up // 3600} ساعت و {(up % 3600) // 60} دقیقه.")
@@ -1905,6 +1922,96 @@ class Daemon:
                 str(r.get("description", "")).lower():
             raise RuntimeError(f"edit failed: {r.get('description')}")
 
+    # -- relay inbound -----------------------------------------------------
+    def handle_relay_row(self, row: dict) -> bool:
+        """One pushed cloud row. True = ack (payload deleted in D1);
+        False = leave pending for redelivery. Ack only after
+        handle_update returns, i.e. after durable local queueing /
+        command answer, mirroring the sleep drain contract. Dedupe
+        is the persisted seen set + drained ids + deterministic
+        request ids, so at-least-once push never double-answers."""
+        update = row.get("update")
+        uid = update.get("update_id") if isinstance(update, dict) else None
+        if not isinstance(update, dict) or not isinstance(uid, int) \
+                or isinstance(uid, bool):
+            self.log(f"relay: dropping malformed row id={row.get('id')}")
+            return True  # can never be handled; do not wedge the queue
+        state = self.queue.load_state()
+        seen = [u for u in state["seen_update_ids"]
+                if isinstance(u, int) and not isinstance(u, bool)]
+        if uid in seen or (self._sleep_drained is not None
+                           and uid in self._sleep_drained):
+            return True  # redelivery: already handled, ack away
+        try:
+            self.handle_update(
+                update, status_message_id=row.get("status_message_id"))
+        except Exception as e:
+            n = self._relay_failures.get(uid, 0) + 1
+            self._relay_failures[uid] = n
+            self.log(f"relay handle error update={uid} failure {n}: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:200]}")
+            if n < 3:
+                return False  # redelivered on reconnect/pull
+            self.log(f"relay poison update {uid} acked after 3 failures")
+        self._relay_failures.pop(uid, None)
+        seen.append(uid)
+        offset = state["offset"] if isinstance(
+            state["offset"], int) else 0
+        self.queue.save_state(max(offset, uid + 1), seen[-2000:])
+        if self._sleep_drained is not None:
+            self._sleep_drained.add_many([uid])
+        self._last_poll_ok = time.time()
+        return True
+
+    def _start_background_threads(self) -> None:
+        threading.Thread(target=self._reply_loop, daemon=True).start()
+        threading.Thread(target=self._typing_loop, daemon=True).start()
+        threading.Thread(target=self._status_loop, daemon=True).start()
+        if self.cfg.usage_refresh_seconds:
+            threading.Thread(target=self._usage_loop, daemon=True).start()
+
+    def _flush_batches_on_stop(self) -> None:
+        with self._batch_lock:
+            pending_batches = list(self._batches.values())
+            self._batches.clear()
+        for batch in pending_batches:
+            if batch.get("timer"):
+                batch["timer"].cancel()
+            try:
+                self._flush_batch_data(batch)
+            except Exception as e:
+                self.log(f"batch flush on stop failed (kept on disk): "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+
+    def _run_relay(self) -> int:
+        """Relay main loop: no getUpdates, no direct Bale connection.
+        The WebSocket thread pushes rows; this loop only keeps the
+        local heartbeat file fresh and waits for the stop signal."""
+        self.recover_batches()
+        self.sweep_thinking()
+        self.sweep_parked()
+        self._resume_media()
+        self._start_background_threads()
+        if self._sleep_thread is not None:
+            # Heartbeat only (awake lease + usage sync); delivery is
+            # the WebSocket push, never queue polling.
+            self._sleep_thread.start()
+        self._relay_thread = RelaySyncThread(
+            self.cfg, self.handle_relay_row, log=self.log)
+        self._relay_thread.start()
+        self.log("daemon start relay mode "
+                 f"(worker {self.cfg.sleep_worker_url})")
+        while not self._stop.is_set():
+            self.heartbeat()
+            self._stop.wait(5)
+        self._flush_batches_on_stop()
+        if self._relay_thread is not None:
+            self._relay_thread.stop()
+        if self._sleep_thread is not None:
+            self._sleep_thread.stop()
+        self.log("daemon stopping (signal)")
+        return 0
+
     def _reply_loop(self) -> None:
         # The thread must never die: guard the whole iteration, not
         # just each file (pending_* scans race deletions).
@@ -1950,17 +2057,23 @@ class Daemon:
                 unanswered_claimed=lambda: self.queue.active_claims(
                     self.cfg.claim_lease_seconds),
                 last_usage=self.last_usage_payload,
-                drained=self._sleep_drained)
+                drained=self._sleep_drained,
+                relay=self.cfg.relay_enabled,
+                drain_enabled=not self.cfg.relay_enabled)
             self._startup_hb = {}
             for attempt in range(3):
                 try:
                     hb = self._sleep_thread.client.heartbeat(
                         self.queue.active_claims(
                             self.cfg.claim_lease_seconds),
-                        last_usage=self.last_usage_payload())
+                        last_usage=self.last_usage_payload(),
+                        relay=self.cfg.relay_enabled,
+                        arm_webhook=self.cfg.relay_enabled)
                     self._startup_hb = hb if isinstance(hb, dict) else {}
                     self.log("sleep heartbeat on startup: "
                              f"reclaim={hb.get('reclaim')} "
+                             f"arm={hb.get('arm')} "
+                             f"relay={hb.get('relay')} "
                              f"pending={hb.get('pending')}")
                     break
                 except Exception as e:
@@ -1974,14 +2087,20 @@ class Daemon:
         if me.get("ok"):
             self.log(f"bot identity ok: @{(me.get('result') or {}).get('username')}")
         elif me.get("error_code") in (401, 404):
+            where = ("the BOT_TOKEN Cloudflare Secret"
+                     if self.cfg.relay_enabled
+                     else "the vault marker/config")
             raise SystemExit("FATAL: Bale rejected the bot token (getMe "
-                             f"{me.get('error_code')}). Check the vault marker/config.")
+                             f"{me.get('error_code')}). Check {where}.")
         else:
             self.log(f"getMe inconclusive: {me.get('description')}; continuing")
         if self.cfg.bot_commands:
             self.client.call("setMyCommands",
                              {"commands": self.cfg.bot_commands},
                              timeout=15, retries=0)
+
+        if self.cfg.relay_enabled:
+            return self._run_relay()
 
         state = self.queue.load_state()
         offset = state["offset"]
@@ -2036,11 +2155,7 @@ class Daemon:
         self.sweep_thinking()
         self.sweep_parked()
         self._resume_media()
-        threading.Thread(target=self._reply_loop, daemon=True).start()
-        threading.Thread(target=self._typing_loop, daemon=True).start()
-        threading.Thread(target=self._status_loop, daemon=True).start()
-        if self.cfg.usage_refresh_seconds:
-            threading.Thread(target=self._usage_loop, daemon=True).start()
+        self._start_background_threads()
         if self.cfg.sleep_wake_enabled and self._sleep_thread is not None:
             # First tick drains the sleep queue into the local queue.
             self._sleep_thread.start()
@@ -2134,17 +2249,7 @@ class Daemon:
                 self._stop.wait(5)
         # Graceful stop: flush any buffered batch now instead of
         # leaving it for startup recovery.
-        with self._batch_lock:
-            pending_batches = list(self._batches.values())
-            self._batches.clear()
-        for batch in pending_batches:
-            if batch.get("timer"):
-                batch["timer"].cancel()
-            try:
-                self._flush_batch_data(batch)
-            except Exception as e:
-                self.log(f"batch flush on stop failed (kept on disk): "
-                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+        self._flush_batches_on_stop()
         if self._sleep_thread is not None:
             self._sleep_thread.stop()
         self.log("daemon stopping (signal)")

@@ -108,9 +108,9 @@ def transport(method, url, headers, body):
     if url.endswith("/heartbeat"):
         return 200, json.dumps(
             {"ok": True, "reclaim": "deleted", "pending": 3}).encode()
-    if "/queue?after_id=0" in url:
+    if "/queue?after_update_id=0" in url:
         return 200, json.dumps({"ok": True, "rows": ROWS}).encode()
-    if "/queue?after_id=3" in url:
+    if "/queue?after_update_id=12" in url:
         return 200, json.dumps({"ok": True, "rows": []}).encode()
     if url.endswith("/queue/ack"):
         ids = json.loads(body)["ids"]
@@ -125,7 +125,7 @@ check("heartbeat reclaim reported", hb["reclaim"] == "deleted")
 check("bearer header sent",
       calls[-1][2]["Authorization"].startswith("Bearer "))
 check("heartbeat body carries claimed count",
-      calls[-1][3] == {"unanswered_claimed": 2})
+      calls[-1][3] == {"unanswered_claimed": 2, "relay": False})
 client.heartbeat(0, last_usage={"text": "🪙 12٪", "ts": 1700000000})
 check("heartbeat body carries last usage",
       calls[-1][3]["last_usage"] == {"text": "🪙 12٪", "ts": 1700000000})
@@ -148,7 +148,7 @@ check("redrain still acks", result["acked"] == 3)
 
 # Handler failure leaves the row unacked for the next drain.
 def failing_transport(method, url, headers, body):
-    if "/queue?after_id=0" in url:
+    if "/queue?after_update_id=0" in url:
         return 200, json.dumps({"ok": True, "rows": [
             {"id": 9, "update_id": 99, "ts": 9,
              "update": {"update_id": 99, "message": {}}}]}).encode()
@@ -199,7 +199,7 @@ daemon = Daemon(dcfg, client=_MockClient())
 ack_seen = []
 
 def drain_transport(method, url, headers, body):
-    if "/queue?after_id=0" in url:
+    if "/queue?after_update_id=0" in url:
         return 200, json.dumps({"ok": True, "rows": [
             {"id": 21, "update_id": 777, "ts": 1,
              "update": {"update_id": 777, "message": {

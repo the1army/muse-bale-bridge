@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for scripts/send-bale.py shim + hook payload.
 
-No network: BaleClient is monkeypatched; temp dirs only.
+No network: make_client is monkeypatched; temp dirs only.
 Run: python3 tests/test_bale_shim.py
 """
 import importlib.util
@@ -45,7 +45,7 @@ sent = []
 
 
 class FakeClient:
-    def __init__(self, token, **kw):
+    def __init__(self, token=None, **kw):
         sent.append(("init", token))
 
     def send_message(self, chat_id, text, **kw):
@@ -57,7 +57,7 @@ class FakeClient:
         return {"ok": True, "result": {"message_id": 43}}
 
 
-shim.BaleClient = FakeClient
+shim.make_client = lambda cfg: FakeClient()
 
 check("shim text sends", shim.main(
     ["text", "111", "--for", "daily-2026-01-01", "گزارش روزانه"]) == 0
@@ -94,7 +94,7 @@ class FailClient(FakeClient):
         return dict(self.result)
 
 
-shim.BaleClient = FailClient
+shim.make_client = lambda cfg: FailClient()
 check("shim definitive 4xx releases key", shim.main(
     ["text", "111", "--for", "rel-1", "hi"]) == 1
     and "rel-1" not in json.loads(
@@ -121,7 +121,7 @@ check("shim corrupt state fails closed", shim.main(
     ["text", "111", "--for", "new-1", "hi"]) == 1
     and state_file.read_text() == "{corrupt")
 state_file.write_text(good_state)
-shim.BaleClient = FakeClient
+shim.make_client = lambda cfg: FakeClient()
 
 # --- hook: one JSON object, structured protocol, cheap silent ---
 from bridge import hook as hook_mod  # noqa: E402

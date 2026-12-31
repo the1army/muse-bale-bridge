@@ -1,8 +1,10 @@
 # Extras: voice transcription, status panel, one-click install
 
-All three are additive modules/scripts. Nothing in `bridge/daemon.py`
-or `bridge/bale.py` was changed; the queue file format only gains
-optional fields, so existing queue readers keep working unchanged.
+Additive modules/scripts around the core bridge. The daemon calls
+transcription in-process before a request is claimed; the queue file
+format only gains optional fields, so existing queue readers keep
+working unchanged. Sleep-wake and the full Cloudflare relay are
+documented in `docs/SLEEP-WAKE.fa.md`.
 
 ## 1. Voice auto-transcription (`bridge/transcribe.py`)
 
@@ -38,32 +40,22 @@ Set `BRIDGE_TRANSCRIBE_LANG=fa` to hint Persian (unset = auto-detect).
 Timeout/size caps: `BRIDGE_TRANSCRIBE_TIMEOUT` (300s),
 `BRIDGE_TRANSCRIBE_MAX_MB` (25).
 
-### Wiring it in
+### Wiring
 
-Best (guaranteed before a request is claimed — the hook
-already skips `media_pending` requests): two lines in
-`Daemon._fill_media`, after the download, before
-`req["media_pending"] = False`:
-
-```python
-from .transcribe import transcribe_media_inplace
-transcribe_media_inplace(req)   # never raises; failure = status field
-```
-
-No daemon change: run the watcher next to the daemon:
+The daemon transcribes voice/audio in-process after download and
+before the request becomes claimable, so there is no race with the
+wake hook. A standalone watcher also exists for installs that prefer
+it:
 
 ```bash
 python3 -m bridge.transcribe --watch            # poll queue/ every 1s
 python3 -m bridge.transcribe --watch --once     # cron / one pass
 ```
 
-The watcher enriches request files atomically and writes a
-`queue/media/<id>.transcript.txt` sidecar. Honest limit: without the
-daemon hook there is a race — a voice request may be claimed before
-transcription finishes. The sidecar file records the transcript when
-`transcript_status` is absent from the request.
-The watcher never resurrects a delivered/deleted request and skips
-requests that already have a reply.
+The watcher enriches request files atomically, writes a
+`queue/media/<id>.transcript.txt` sidecar, never resurrects a
+delivered/deleted request and skips requests that already have a
+reply.
 
 ## 2. Local-only status panel (`bridge/status_panel.py`)
 
@@ -113,8 +105,13 @@ daemon, register `hooks/queue-wake.sh` every ~5s).
 ## Tests
 
 ```bash
-python3 tests/test_bridge.py    # existing suite, unchanged
+python3 tests/test_bridge.py
+python3 tests/test_features.py
 python3 tests/test_extras.py    # transcription, panel, installer
+python3 tests/test_bale_shim.py
+python3 tests/test_sleep_wake.py
+python3 tests/test_relay.py
+node --test sleep-worker/tests/worker.test.mjs
 ```
 
 Both are offline: mocked API transport, temp dirs, fake tokens only.

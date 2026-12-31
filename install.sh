@@ -288,7 +288,7 @@ if [ "$SKIP_TESTS" = 0 ]; then
   say "running offline tests..."
   for t in tests/test_bridge.py tests/test_features.py \
            tests/test_extras.py tests/test_bale_shim.py \
-           tests/test_sleep_wake.py; do
+           tests/test_sleep_wake.py tests/test_relay.py; do
     if [ -f "$t" ]; then
       if python3 "$t" >/dev/null; then
         say "$t: PASS"
@@ -355,3 +355,4 @@ say "  3. Message your bot on Bale, then check health:"
 say "       python3 -m bridge.health"
 say "       python3 -m bridge.status_panel   # local-only panel, 127.0.0.1:8765"
 say "  Voice transcription (optional): python3 -m bridge.transcribe --check"
+say "  Sleep-wake / full Cloudflare relay (optional): docs/SLEEP-WAKE.fa.md"

@@ -89,6 +89,15 @@ class Config:
     # secrets.local.json (mode 0600, gitignored) or BALE_QUEUE_SECRET.
     sleep_wake_enabled: bool = False
     sleep_worker_url: str = ""
+    # Full relay (optional, needs the sleep worker): the Bale webhook
+    # stays armed permanently, updates are pushed to the daemon over
+    # a WebSocket to the Worker's Durable Object, and every outbound
+    # call/media stream goes through the Worker. The daemon then
+    # never connects to tapi.bale.ai and does not need (or use) the
+    # bot token: it lives only as a Cloudflare Secret. Turning this
+    # off and restarting returns to direct polling (the heartbeat
+    # tells the Worker to delete the webhook).
+    relay_enabled: bool = False
     sleep_secrets_file: str = "secrets.local.json"
     sleep_heartbeat_seconds: int = 10
     sleep_drain_seconds: int = 15
@@ -157,7 +166,19 @@ def load_config(path: str | Path | None = None) -> Config:
 
 def validate(cfg: Config) -> Config:
     errs: list[str] = []
-    if not isinstance(cfg.bot_token, str) or not TOKEN_RE.fullmatch(cfg.bot_token or ""):
+    token_ok = isinstance(cfg.bot_token, str) and bool(
+        TOKEN_RE.fullmatch(cfg.bot_token or ""))
+    if cfg.relay_enabled is True:
+        # Relay mode never uses the token locally; empty is fine and
+        # preferred. A present-but-malformed value is still an error
+        # so a typo cannot silently break a later rollback.
+        if cfg.bot_token and not token_ok:
+            errs.append(
+                "bot_token is malformed: in relay mode leave it empty "
+                "(the token lives only as a Cloudflare Secret), or use "
+                "the vault marker 'hsurr:custom.bale-bridge' so direct "
+                "rollback keeps working")
+    elif not token_ok:
         errs.append(
             "bot_token missing/placeholder/malformed: use the vault marker "
             "'hsurr:custom.bale-bridge' (preferred), BALE_BOT_TOKEN, or a raw "
@@ -212,7 +233,7 @@ def validate(cfg: Config) -> Config:
             errs.append(f"{key} must be an integer in [{lo}, {hi}]")
     for key in ("rich_rtl", "typing_indicator", "multi_user",
                 "queue_reactions", "voice_reply_to_voice",
-                "sleep_wake_enabled"):
+                "sleep_wake_enabled", "relay_enabled"):
         if not isinstance(getattr(cfg, key), bool):
             errs.append(f"{key} must be true or false")
     if not isinstance(cfg.sleep_worker_url, str):
@@ -231,6 +252,11 @@ def validate(cfg: Config) -> Config:
             or ".." in Path(cfg.sleep_secrets_file).parts:
         errs.append("sleep_secrets_file must be a relative path inside "
                     "the bridge directory")
+    if cfg.relay_enabled is True and cfg.sleep_wake_enabled is not True:
+        errs.append(
+            "relay_enabled needs sleep_wake_enabled true and "
+            "sleep_worker_url set: the relay Worker is the sleep "
+            "worker (permanent webhook + Durable Object push)")
     if cfg.sleep_wake_enabled and cfg.multi_user is True:
         errs.append(
             "sleep_wake_enabled cannot combine with multi_user: the "

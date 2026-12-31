@@ -28,6 +28,8 @@ CLI (activation / diagnostics, run by hand):
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import secrets as _secrets
@@ -35,6 +37,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -81,6 +84,9 @@ def generate_secrets(cfg: Config) -> Path:
     payload = {
         "queue_secret": _secrets.token_urlsafe(32),
         "webhook_secret": _secrets.token_urlsafe(32),
+        # Separate secret for the /relay/* endpoints, so the relay
+        # path can be rotated without touching the sleep queue path.
+        "relay_secret": _secrets.token_urlsafe(32),
     }
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -97,6 +103,44 @@ def load_webhook_secret(cfg: Config) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def load_relay_secret(cfg: Config) -> str:
+    """RELAY_SECRET from env or secrets.local.json; falls back to the
+    queue secret when no separate relay secret was generated."""
+    env = os.environ.get("BALE_RELAY_SECRET", "").strip()
+    if env:
+        return env
+    data = load_json(secrets_path(cfg), {})
+    if isinstance(data, dict):
+        value = data.get("relay_secret")
+        if isinstance(value, str) and len(value.strip()) >= 32:
+            return value.strip()
+    return load_queue_secret(cfg)
+
+
+def sign_headers(secret: str, method: str, path: str,
+                 body: bytes | None = None,
+                 body_sha256: str | None = None) -> dict:
+    """HMAC signature headers for one daemon -> worker request.
+
+    Canonical form (worker.js verifyDaemonAuth):
+      v1\nMETHOD\npath?query\ntimestamp\nnonce\nsha256(body)
+    The nonce is single-use at the worker and the timestamp window
+    is 300s, so a captured request cannot be replayed. For uploads
+    body_sha256 is the file hash, verified by the worker while the
+    bytes stream past."""
+    digest = body_sha256 or hashlib.sha256(body or b"").hexdigest()
+    ts = str(int(time.time()))
+    nonce = _secrets.token_urlsafe(24)
+    canonical = "\n".join(
+        ["v1", method.upper(), path, ts, nonce, digest])
+    sig = hmac.new(secret.encode(), canonical.encode(),
+                   hashlib.sha256).hexdigest()
+    return {"Authorization": f"Bearer {secret}",
+            "X-Bridge-Timestamp": ts,
+            "X-Bridge-Nonce": nonce,
+            "X-Bridge-Signature": sig}
 
 
 class SleepWorkerClient:
@@ -127,13 +171,14 @@ class SleepWorkerClient:
                 "queue secret missing: run --gen-secrets and enter the "
                 "same value as the QUEUE_SECRET Cloudflare Secret")
         body = None
-        headers = {"Authorization": f"Bearer {self.secret}",
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+        headers = {**sign_headers(self.secret, method, path, body),
                    "Accept": "application/json",
                    # Cloudflare's browser-integrity check 403s the default
                    # Python-urllib user agent (error 1010) on workers.dev.
                    "User-Agent": "muse-bale-bridge/1.0"}
         if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
             status, raw = self._transport(
@@ -154,18 +199,30 @@ class SleepWorkerClient:
     def health(self):
         return self.request("GET", "/health")
 
-    def heartbeat(self, unanswered_claimed: int = 0, last_usage=None):
-        payload = {"unanswered_claimed": int(unanswered_claimed)}
+    def heartbeat(self, unanswered_claimed: int = 0, last_usage=None,
+                  relay: bool = False, arm_webhook: bool = False):
+        # relay:true keeps the webhook armed permanently (full relay
+        # mode); relay:false is direct mode and reclaims polling.
+        # Always sent, so flipping the config flag and restarting is
+        # the whole switch/rollback.
+        payload = {"unanswered_claimed": int(unanswered_claimed),
+                   "relay": bool(relay)}
+        if arm_webhook:
+            # Startup only: re-register the webhook URL even if meta
+            # says armed, so a rotated WEBHOOK_SECRET takes effect on
+            # restart instead of at the hourly cron repair.
+            payload["arm_webhook"] = True
         if isinstance(last_usage, dict) and last_usage.get("text"):
             payload["last_usage"] = {
                 "text": str(last_usage["text"])[:1000],
                 "ts": int(last_usage.get("ts") or 0)}
         return self.request("POST", "/heartbeat", payload)
 
-    def fetch_queue(self, after_id: int = 0, limit: int = 50):
+    def fetch_queue(self, after_update_id: int = 0, limit: int = 50):
         limit = max(1, min(200, int(limit)))
         data = self.request(
-            "GET", f"/queue?after_id={int(after_id)}&limit={limit}")
+            "GET",
+            f"/queue?after_update_id={int(after_update_id)}&limit={limit}")
         rows = data.get("rows")
         return rows if isinstance(rows, list) else []
 
@@ -235,9 +292,10 @@ def drain_cloud_queue(cfg: Config, handle_update, *, client=None,
     client = client or SleepWorkerClient(cfg)
     drained = drained or DrainedIds(cfg.queue_path)
     handled, acked, failed = 0, 0, 0
-    after_id = 0
+    after_update_id = 0
     for _page in range(20):  # at most 20*50 = 1000 rows per drain
-        rows = client.fetch_queue(after_id=after_id, limit=50)
+        rows = client.fetch_queue(
+            after_update_id=after_update_id, limit=50)
         if not rows:
             break
         ack_ids: list[int] = []
@@ -246,10 +304,10 @@ def drain_cloud_queue(cfg: Config, handle_update, *, client=None,
             if not isinstance(row, dict):
                 continue
             row_id = row.get("id")
-            if isinstance(row_id, int):
-                after_id = max(after_id, row_id)
             update = row.get("update")
             uid = update.get("update_id") if isinstance(update, dict) else None
+            if isinstance(uid, int) and not isinstance(uid, bool):
+                after_update_id = max(after_update_id, uid)
             if not isinstance(row_id, int) or not isinstance(update, dict) \
                     or not isinstance(uid, int) or isinstance(uid, bool):
                 # Malformed row can never be handled; ack it away so it
@@ -302,7 +360,8 @@ class SleepSyncThread(threading.Thread):
     def __init__(self, cfg: Config, handle_update, *, log,
                  unanswered_claimed=lambda: 0, last_usage=lambda: None,
                  client=None,
-                 drained: DrainedIds | None = None):
+                 drained: DrainedIds | None = None,
+                 relay: bool = False, drain_enabled: bool = True):
         super().__init__(daemon=True, name="sleep-sync")
         self.cfg = cfg
         self.handle_update = handle_update
@@ -311,6 +370,11 @@ class SleepSyncThread(threading.Thread):
         self.last_usage = last_usage
         self.client = client or SleepWorkerClient(cfg)
         self.drained = drained or DrainedIds(cfg.queue_path)
+        # Relay mode: delivery is the WebSocket push, so this thread
+        # only heartbeats (awake lease, usage sync, webhook repair)
+        # and never polls the cloud queue.
+        self.relay = relay
+        self.drain_enabled = drain_enabled
         self._stop_event = threading.Event()
 
     def stop(self) -> None:
@@ -324,11 +388,12 @@ class SleepSyncThread(threading.Thread):
             except Exception:
                 usage = None
             result["heartbeat"] = self.client.heartbeat(
-                self.unanswered_claimed(), last_usage=usage)
+                self.unanswered_claimed(), last_usage=usage,
+                relay=self.relay)
         except Exception as e:
             self.log(f"sleep heartbeat failed: {scrub(str(e))[:160]}")
             result["heartbeat_error"] = True
-        if drain:
+        if drain and self.drain_enabled:
             try:
                 result["drain"] = drain_cloud_queue(
                     self.cfg, self.handle_update, client=self.client,
@@ -365,7 +430,9 @@ def main(argv: list[str] | None = None) -> int:
         if "--health" in argv:
             print(json.dumps(client.health(), ensure_ascii=False, indent=2))
         elif "--heartbeat" in argv:
-            print(json.dumps(client.heartbeat(), ensure_ascii=False))
+            print(json.dumps(
+                client.heartbeat(relay=cfg.relay_enabled),
+                ensure_ascii=False))
         elif "--setup" in argv:
             print(json.dumps(client.setup(), ensure_ascii=False))
         elif "--webhook-off" in argv:

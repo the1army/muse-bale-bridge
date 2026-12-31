@@ -3,7 +3,7 @@
 Private bridge between the owner and their Muse on Bale
 (see `LICENSE` for the MIT licence).
 
-## Architecture (awake by default, optional sleep wake-up)
+## Architecture (awake by default, optional sleep wake-up and full relay)
 
 ```
 Bale ──getUpdates long-poll──▶ daemon (run_daemon.py)
@@ -181,7 +181,10 @@ then create `config.json` there (mode 0600), e.g.:
   "attachment_root": "outbox",
   "max_download_mb": 20,
   "max_upload_mb": 20,
-  "voice_reply_to_voice": true
+  "voice_reply_to_voice": true,
+  "sleep_wake_enabled": false,
+  "sleep_worker_url": "",
+  "relay_enabled": false
 }
 ```
 
@@ -236,11 +239,55 @@ python3 scripts/send-bale.py text <YOUR_BALE_USER_ID> --for daily-YYYY-MM-DD '<t
 python3 scripts/send-bale.py file <YOUR_BALE_USER_ID> --for <key> outbox/<file> [caption]
 ```
 
+In relay mode the shim sends through the Worker like the daemon
+(no local bot token, no direct tapi.bale.ai connection).
 Exactly-once per `--for` key (reserved under lock before sending,
 persisted in `state/send-bale-replied.json`; duplicates refused with
 exit 3, definitive Bale rejections release the key). Plain text is
 Markdown-neutralised; files must live under `outbox/`; only
 allowlisted private chats. Scheduled jobs can point at this path.
+
+## Full relay mode (optional, relay_enabled)
+
+- Same Worker, permanent webhook. Heartbeat carries `relay: true`;
+  any heartbeat without it (including an older direct daemon) clears
+  relay mode in D1 meta and deletes the webhook, which is the fast
+  rollback. Cron in relay mode only repairs webhook drift hourly,
+  retries wake email while asleep and cleans up; delivery is never
+  cron or polling.
+- Inbound: webhook (POST only, >=32-char secret path segment,
+  256 KB body cap, auth-failure bucket, private-owner gate) -> D1
+  queue (unique update_id, ordered by update_id) -> RelayHub
+  Durable Object (hibernation WebSocket, one active socket,
+  backpressure, 60s push lease, held after 50 attempts with an
+  owner notice) pushes rows on connect and on insert. The daemon
+  acks over the socket only after durable local handling (file +
+  directory fsync); ack sets payload=NULL in D1, leaving only the
+  dedupe row (deleted after 30 days). Unacked payloads expire
+  after 7 days (held + payload deleted + owner notice). Local
+  commands and the glass cancel queue to the daemon while awake
+  and are answered by the Worker while asleep, as in direct sleep
+  mode.
+- Outbound: POST /relay/api with a method allowlist and owner-chat
+  gate, one idempotency key per logical call (stored minimal result,
+  ids only; definitive 4xx/429 releases the key, ambiguous failures
+  keep it so a retry cannot duplicate). Files stream through
+  /relay/upload and /relay/file with a 20 MB cap and no storage.
+  The bot token exists only as a Cloudflare Secret in this mode;
+  the daemon holds only the relay secret (separate from the sleep
+  queue secret when generated). Every daemon request is
+  HMAC-signed (method/path/timestamp/nonce/body-hash, 300s window,
+  single-use nonce in D1); uploads sign the file hash, verified
+  incrementally while streaming. Rollback with a non-empty queue:
+  first direct heartbeat deletes the webhook before any
+  getUpdates, the cloud queue (held rows included) drains in
+  update_id order, and the polling offset advances past handled
+  updates. Authenticated /health exposes ages/depths/held/ws
+  state/last Bale error code only, never message text.
+- The daemon's WebSocket/HTTP file transport honours the standard
+  https_proxy CONNECT tunnel (the Muse environment has no direct
+  TCP egress); plain HTTPS calls already went through urllib's
+  proxy handling.
 
 ## Tests (offline, mocks only)
 
@@ -250,16 +297,21 @@ python3 tests/test_features.py    # buttons/forward/callback/private-only/voice
 python3 tests/test_extras.py      # transcribe/status panel/installer
 python3 tests/test_bale_shim.py   # send-bale shim + hook payload
 python3 tests/test_sleep_wake.py  # sleep sync client/drain/config
-node --test sleep-worker/tests/worker.test.mjs  # sleep worker
-# 306 Python checks + 15 worker tests at 1.4.2
+python3 tests/test_relay.py       # relay client/ws/integrity/crash
+node --test sleep-worker/tests/worker.test.mjs  # sleep+relay worker
 ```
 
 ## Security review
 
-External endpoints in code: `tapi.bale.ai` by default, plus opt-in
-transcription API hosts (OpenAI/Groq, explicit backend + key only)
-and, only when the sleep path is explicitly enabled, the owner's
-Cloudflare Worker and registration-email SMTP server.
+External endpoints in code: `tapi.bale.ai` in direct mode, plus
+opt-in transcription API hosts (OpenAI/Groq, explicit backend + key
+only) and, only when the sleep path is explicitly enabled, the
+owner's Cloudflare Worker and registration-email SMTP server. In
+relay mode the daemon's only endpoint is the owner's Worker; the
+Worker talks to `tapi.bale.ai`. Bale is an Iranian service: messages
+transit and are stored on Bale servers in every mode, this is not an
+official Muse channel, and no guarantee about account restriction
+is made.
 `install.sh` standalone mode clones
 `github.com/the1army/muse-bale-bridge` by default. No other
 network calls; status panel binds loopback only and leaks no queue
@@ -274,7 +326,10 @@ Restart: stop the daemon, wait for the long poll to end (up to ~25s),
 then start `run_daemon.py` again from `<install-dir>`.
 Never run two pollers on one bot token (Bale 409 conflicts). Messages
 sent while the daemon is down stay in Bale (24h) and are picked up on
-the next poll from the saved offset.
+the next poll from the saved offset. In relay mode there is no poll:
+restart reconnects the WebSocket and unacked D1 rows redeliver;
+switching `relay_enabled` off and starting the direct daemon deletes
+the webhook before the first getUpdates and drains the cloud queue.
 
 ## Known unverified live behaviours
 
@@ -290,7 +345,7 @@ the next poll from the saved offset.
 ## Versioning
 
 Semantic versioning: breaking change → major, new feature → minor,
-bug fix → patch. Current version: 1.4.2
+bug fix → patch. Current version: 1.5.0
 (`bridge/__init__.py: __version__`). Every update bumps the version
 by its importance and gets Persian notes in CHANGELOG.md (and a
 GitHub Release when the maintainer publishes one).

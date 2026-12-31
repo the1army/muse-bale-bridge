@@ -22,3 +22,9 @@ usage_last.json
 voice_prefs.json
 IMPLEMENTATION-REPORT.fa.md
 muse-bale-bridge-v2.service.local
+config.json.bak.*
+.env*
+sleep-worker/.dev.vars*
+wrangler.toml
+*.zip
+*.bak

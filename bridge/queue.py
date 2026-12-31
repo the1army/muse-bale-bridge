@@ -49,6 +49,17 @@ def atomic_write(path: Path, obj) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    # fsync the directory too: file fsync + rename alone does not
+    # guarantee the new name survives a power loss, and the relay
+    # ack (payload deletion in D1) relies on this being durable.
+    try:
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
     try:
         os.chmod(path, 0o600)
     except OSError:

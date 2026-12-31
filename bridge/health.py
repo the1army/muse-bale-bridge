@@ -39,6 +39,8 @@ def health() -> tuple[dict, int]:
         "active_claims": queue.active_claims(cfg.claim_lease_seconds),
         "failed_parked": len(list((queue.dir / "failed").glob("*.json"))),
         "rich_rtl": cfg.rich_rtl,
+        "relay_enabled": cfg.relay_enabled,
+        "sleep_wake_enabled": cfg.sleep_wake_enabled,
         "allowed_users": len(cfg.allowed_user_ids),
     }
     return info, 0 if info["ok"] else 1

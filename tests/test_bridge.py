@@ -1343,7 +1343,8 @@ for _i in range(10):
                  {"chat_id": 111, "_parked_reason": "invalid-payload"})
 daemon.sweep_parked(); daemon.sweep_parked()
 check("legacy failed migrated+notified once x10",
-      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 10)
+      all(load_json(daemon.queue.dir / "failed" / f"legacy-{_i}.json")
+          ["_park_notice"]["state"] == "notified" for _i in range(10)))
 # notice attempt cap
 sent.clear()
 _cap = daemon.queue.dir / "failed" / "cap.json"
@@ -1387,6 +1388,92 @@ for _i in range(11):
 check("transient attachment parks after 10 separate tries with notice",
       not daemon.queue.reply_path(_tr).exists()
       and (daemon.queue.dir / "failed" / f"{_tr}.json").exists())
+
+
+# --- v1.5.6 Sama gaps: sweep starvation, sidecar, legacy owner ---
+# 950 terminal + 50 pending: one sweep must reach all 50 pending
+d156 = fresh_daemon("d-156")
+_fd = d156.queue.dir / "failed"; _fd.mkdir(parents=True, exist_ok=True)
+for _i in range(950):
+    atomic_write(_fd / f"a-notified-{_i:04d}.json",
+                 {"chat_id": 111, "_park_notified": True,
+                  "_park_notice": {"state": "notified", "chat_id": 111,
+                                   "attempts": 0, "next_try": 0}})
+for _i in range(50):
+    atomic_write(_fd / f"z-pending-{_i:02d}.json",
+                 {"chat_id": 111, "_parked_reason": "x",
+                  "_park_notice": {"state": "pending", "chat_id": 111,
+                                   "attempts": 0, "next_try": 0}})
+sent.clear(); d156.sweep_parked()
+check("sweep starvation: 950 notified + 50 pending all notified",
+      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 50)
+sent.clear(); d156.sweep_parked()
+check("sweep starvation: second sweep sends nothing", not sent)
+# sidecar + main record = one park, exactly one notice x10
+d156b = fresh_daemon("d-156b")
+_fd = d156b.queue.dir / "failed"; _fd.mkdir(parents=True, exist_ok=True)
+for _i in range(10):
+    _rid = f"side-{_i}"
+    atomic_write(_fd / f"{_rid}.json",
+                 {"chat_id": 111, "_parked_reason": "x",
+                  "_park_notice": {"state": "pending", "chat_id": 111,
+                                   "attempts": 0, "next_try": 0}})
+    atomic_write(_fd / f"{_rid}.park-notice.json",
+                 {"chat_id": 111, "_parked_reason": "x",
+                  "_park_notice": {"state": "pending", "chat_id": 111,
+                                   "attempts": 0, "next_try": 0}})
+sent.clear(); d156b.sweep_parked(); d156b.sweep_parked()
+check("sidecar+main exactly one notice x10",
+      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 10)
+# legacy reply without chat_id notifies owner x10, never suppressed
+d156c = fresh_daemon("d-156c")
+_fd = d156c.queue.dir / "failed"; _fd.mkdir(parents=True, exist_ok=True)
+for _i in range(10):
+    atomic_write(_fd / f"legacy-nochat-{_i}.json",
+                 {"text": "x", "_parked_reason": "invalid-payload"})
+sent.clear(); d156c.sweep_parked(); d156c.sweep_parked()
+check("legacy without chat_id notifies owner once x10",
+      sum(1 for m, pp in sent if pp.get("chat_id") == 111
+          and "ارسالش انجام نشد" in pp.get("text", "")) == 10)
+# normalization: inf next_try, float attempts, corrupt state + notified
+d156d = fresh_daemon("d-156d")
+_fd = d156d.queue.dir / "failed"; _fd.mkdir(parents=True, exist_ok=True)
+(_fd / "inf.json").write_text(
+    '{"chat_id":111,"_park_notice":{"state":"pending","chat_id":111,'
+    '"attempts":2.0,"next_try":Infinity}}')
+atomic_write(_fd / "corrupt-state.json",
+             {"chat_id": 111, "_park_notified": True,
+              "_park_notice": {"state": "bogus", "chat_id": 111,
+                               "attempts": 0, "next_try": 0}})
+sent.clear(); d156d.sweep_parked()
+check("inf next_try + float attempts normalized and notified",
+      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 1
+      and load_json(_fd / "inf.json")["_park_notice"]["attempts"] == 2)
+check("corrupt state with _park_notified never resent",
+      load_json(_fd / "corrupt-state.json")["_park_notice"]["state"] == "notified")
+# quarantine notifies owner exactly once
+(_fd / "broken.json").write_text("{nope")
+sent.clear(); d156d.sweep_parked(); d156d.sweep_parked()
+check("quarantined record notifies owner once",
+      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 1)
+# real candidate tests: oversize/protected first, valid second
+d156e = fresh_daemon("d-156e")
+_ob = TMP / "d-156e" / "outbox"
+(_ob / "big.bin").write_bytes(b"x" * (21 * 1024 * 1024))
+(_ob / "outbox").mkdir(exist_ok=True)
+(_ob / "outbox" / "big.bin").write_text("small")
+check("oversize first candidate skipped for valid second",
+      d156e.validate_attachment("outbox/big.bin")[0] is not None
+      and d156e.validate_attachment("outbox/big.bin")[0].stat().st_size == 5)
+(_ob / "secrets.local.json").write_text("x")
+try:
+    (_ob / "link.txt").symlink_to(_ob / "secrets.local.json")
+except FileExistsError:
+    pass
+(_ob / "outbox" / "link.txt").write_text("ok")
+check("protected first candidate skipped for valid second",
+      d156e.validate_attachment("outbox/link.txt")[0] is not None
+      and d156e.validate_attachment("outbox/link.txt")[0].read_text() == "ok")
 
 
 print(f"ALL PASS ({PASS} checks)")

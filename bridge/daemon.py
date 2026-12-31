@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import signal
@@ -297,6 +298,10 @@ class Daemon:
         # moves to CLOSING via clear_thinking's tombstone.
         self._status_delivering: set[str] = set()
         self._last_status_sweep = 0.0
+        # Terminal parked records already seen, keyed by path +
+        # (mtime_ns, size): sweep scans past them without re-reading,
+        # so >50 old notified files can never starve newer notices.
+        self._park_terminal_cache: dict[str, tuple[int, int]] = {}
         loaded = load_json(self._thinking_path, {})
         self._thinking: dict[str, dict] = loaded if isinstance(loaded, dict) else {}
         # Legacy bubbles (older daemon) may lack base_text/text/
@@ -1039,28 +1044,58 @@ class Daemon:
                 dest = qdir / f"{path.stem}-{int(time.time())}.json"
             path.replace(dest)
             self.log(f"parked record quarantined {path.stem}: {why}")
+            # Tell the owner (never the record's own chat, which may
+            # be corrupt/non-allowlisted) exactly once via a durable
+            # notice record keyed by the quarantined rid.
+            notice_path = self.queue.dir / "failed" / \
+                f"{path.stem}.quarantine-notice.json"
+            if not notice_path.exists() and self.cfg.owner_id is not None:
+                try:
+                    atomic_write(notice_path, {
+                        "chat_id": self.cfg.owner_id,
+                        "_parked_reason": "quarantined",
+                        "_park_notice": {
+                            "state": "pending",
+                            "chat_id": self.cfg.owner_id,
+                            "partial": False, "attempts": 0,
+                            "next_try": 0}})
+                except OSError as e:
+                    self.log(f"quarantine notice persist failed "
+                             f"{path.stem}: {e}")
         except OSError as e:
             self.log(f"parked record quarantine failed {path.stem}: {e}")
 
     @staticmethod
-    def _normalize_notice(notice) -> dict | None:
+    def _normalize_notice(notice, notified: bool = False) -> dict | None:
         if not isinstance(notice, dict):
             return None
         state = notice.get("state")
         if state not in ("pending", "sending", "notified", "failed"):
-            state = "pending"
+            # A durable _park_notified flag wins over a corrupt state:
+            # never resend a notice already recorded as delivered.
+            state = "notified" if notified else "pending"
         attempts = notice.get("attempts", 0)
-        if not isinstance(attempts, int) or isinstance(attempts, bool) \
-                or attempts < 0:
+        if isinstance(attempts, bool) or not isinstance(attempts, (int, float)) \
+                or not math.isfinite(attempts) or attempts < 0:
             attempts = 0
+        attempts = int(attempts)  # 2.0/2.9 from JSON -> 2
         next_try = notice.get("next_try", 0)
-        if not isinstance(next_try, (int, float)) \
-                or isinstance(next_try, bool) or next_try < 0:
-            next_try = 0
+        if isinstance(next_try, bool) \
+                or not isinstance(next_try, (int, float)) \
+                or not math.isfinite(next_try) or next_try < 0:
+            next_try = 0  # inf/nan must not park the notice forever
         notice.update({"state": state, "attempts": attempts,
                        "next_try": float(next_try),
                        "partial": bool(notice.get("partial"))})
         return notice
+
+    @staticmethod
+    def _park_rid(path: Path) -> str:
+        name = path.name
+        for suffix in (".park-notice.json", ".quarantine-notice.json"):
+            if name.endswith(suffix):
+                return name[:-len(suffix)]
+        return path.stem
 
     def sweep_parked(self) -> None:
         """Deliver durable parked notices; one corrupt record can
@@ -1068,37 +1103,96 @@ class Daemon:
         relay mode (stable idempotency key + stored result). In
         direct mode Bale has no idempotency key, so the policy is
         at-most-once: a notice left in `sending` by a crash is
-        marked UNKNOWN/notified and never auto-resent."""
+        marked UNKNOWN/notified and never auto-resent.
+
+        The batch cap counts only actionable records (a send attempt
+        or quarantine), never terminal/not-due ones, and unchanged
+        terminal records are skipped from an in-memory signature
+        cache — so any number of old notified files ahead in name
+        order cannot starve a newer pending notice."""
         failed_dir = self.queue.dir / "failed"
         try:
-            paths = sorted(failed_dir.glob("*.json"))[:PARK_SWEEP_BATCH]
+            paths = sorted(failed_dir.glob("*.json"))
         except OSError as e:
             self.log(f"park sweep list failed: {e}")
             return
+        # A sidecar notice and its main record are ONE park: the
+        # sidecar (written when the main record could not persist)
+        # owns the notice and the main file is skipped, so the owner
+        # is never told twice for the same rid.
+        sidecar_rids = {self._park_rid(p) for p in paths
+                        if p.name.endswith(".park-notice.json")}
+        seen = set()
+        acted = 0
         for path in paths:
+            if acted >= PARK_SWEEP_BATCH:
+                break
+            if path.name.endswith(".json") and not path.name.endswith(
+                    (".park-notice.json", ".quarantine-notice.json")) \
+                    and path.stem in sidecar_rids:
+                continue
+            seen.add(path.name)
             try:
-                self._sweep_one_parked(path)
+                st = path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+            if self._park_terminal_cache.get(path.name) == sig:
+                continue
+            try:
+                counted = self._sweep_one_parked(path)
             except Exception as e:
+                counted = True
                 self.log(f"park sweep error {path.stem}: "
                          f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            if counted:
+                acted += 1
+            # Cache terminal records by signature so later sweeps
+            # scan past them without re-reading the file.
+            try:
+                data = load_json(path, None)
+                notice = data.get("_park_notice") if isinstance(data, dict) else None
+                if isinstance(data, dict) and (
+                        data.get("_park_notified")
+                        or (isinstance(notice, dict)
+                            and notice.get("state") in ("notified", "failed"))):
+                    st = path.stat()
+                    self._park_terminal_cache[path.name] = (
+                        st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+        # Bound the cache to files that still exist.
+        if len(self._park_terminal_cache) > 5000:
+            names = {p.name for p in paths}
+            self._park_terminal_cache = {
+                k: v for k, v in self._park_terminal_cache.items()
+                if k in names}
 
-    def _sweep_one_parked(self, path: Path) -> None:
-        # Sidecar notice written when the park record itself could
-        # not be persisted (see _park_delivery).
+    def _sweep_one_parked(self, path: Path) -> bool:
+        """Process one record. Returns True when it consumed a batch
+        slot (send attempt / quarantine / legacy bubble notice);
+        terminal, suppressed and not-due records return False so
+        they never starve actionable ones behind them."""
+        rid = self._park_rid(path)
         data = load_json(path, None)
         if not isinstance(data, dict):
             self._quarantine_failed(path, "non-object record")
-            return
-        notice = self._normalize_notice(data.get("_park_notice"))
+            return True
+        notice = self._normalize_notice(
+            data.get("_park_notice"), bool(data.get("_park_notified")))
         if notice is None:
             if data.get("_park_notified"):
-                return
+                return False
             # Legacy failed files (pre-notice) and parks whose record
-            # write failed: synthesize a notice once, visibly.
+            # write failed: synthesize a notice once, visibly. A
+            # legacy reply without chat_id belongs to the owner —
+            # notify the owner's chat, never suppress it silently.
             chat_id = data.get("chat_id")
+            if chat_id is None:
+                chat_id = self.cfg.owner_id
             if data.get("_parked_reason") == "worker_attempts_exhausted":
                 self.fail_thinking(
-                    path.stem,
+                    rid,
                     "⚠️ این درخواست بعد از چند تلاش بی‌نتیجه کنار "
                     "گذاشته شد؛ لطفاً دوباره بفرست.")
                 data["_park_notified"] = True
@@ -1109,9 +1203,9 @@ class Daemon:
                 try:
                     atomic_write(path, data)
                 except OSError as e:
-                    self.log(f"park notice mark failed {path.stem}: {e}")
-                self.log(f"legacy parked request notified {path.stem}")
-                return
+                    self.log(f"park notice mark failed {rid}: {e}")
+                self.log(f"legacy parked request notified {rid}")
+                return True
             notice = {"state": "pending", "chat_id": chat_id,
                       "partial": False, "attempts": 0, "next_try": 0,
                       "legacy": True}
@@ -1119,56 +1213,66 @@ class Daemon:
             try:
                 atomic_write(path, data)
             except OSError as e:
-                self.log(f"legacy park notice persist failed "
-                         f"{path.stem}: {e}")
-                return
-            self.log(f"legacy parked record migrated {path.stem} "
+                self.log(f"legacy park notice persist failed {rid}: {e}")
+                return True
+            self.log(f"legacy parked record migrated {rid} "
                      f"reason={data.get('_parked_reason')}")
         else:
             data["_park_notice"] = notice
+            if data.get("_park_notified") and notice["state"] in (
+                    "pending", "sending"):
+                notice["state"] = "notified"
         if notice["state"] in ("notified", "failed"):
-            return
+            if data.get("_park_notified"):
+                try:
+                    atomic_write(path, data)  # persist normalization
+                except OSError:
+                    pass
+            return False
         if notice["attempts"] >= MAX_PARK_NOTICE_ATTEMPTS:
             notice["state"] = "failed"
-            self.log(f"park notice gave up {path.stem} after "
+            self.log(f"park notice gave up {rid} after "
                      f"{notice['attempts']} attempts")
             try:
                 atomic_write(path, data)
             except OSError as e:
-                self.log(f"park notice persist failed {path.stem}: {e}")
-            return
+                self.log(f"park notice persist failed {rid}: {e}")
+            return False
         chat_id = notice.get("chat_id")
+        if chat_id is None:
+            chat_id = self.cfg.owner_id
+            notice["chat_id"] = chat_id
         if not self.cfg.chat_allowed(chat_id):
             notice["state"] = "notified"
             notice["suppressed"] = "non-allowlisted"
-            self.log(f"park notice suppressed {path.stem} "
+            self.log(f"park notice suppressed {rid} "
                      f"reason=non-allowlisted")
             try:
                 atomic_write(path, data)
             except OSError as e:
-                self.log(f"park notice persist failed {path.stem}: {e}")
-            return
+                self.log(f"park notice persist failed {rid}: {e}")
+            return False
         if notice["state"] == "sending" and not self.cfg.relay_enabled:
             # Direct mode, crash mid-send: outcome UNKNOWN.
             # At-most-once: never auto-resend.
             notice["state"] = "notified"
             notice["unknown"] = True
             data["_park_notified"] = True
-            self.log(f"park notice UNKNOWN (direct mode) {path.stem}; "
+            self.log(f"park notice UNKNOWN (direct mode) {rid}; "
                      f"not resent")
             try:
                 atomic_write(path, data)
             except OSError as e:
-                self.log(f"park notice persist failed {path.stem}: {e}")
-            return
+                self.log(f"park notice persist failed {rid}: {e}")
+            return False
         if time.time() < notice["next_try"]:
-            return
+            return False
         notice["state"] = "sending"
         try:
             atomic_write(path, data)
         except OSError as e:
-            self.log(f"park notice persist failed {path.stem}: {e}")
-            return
+            self.log(f"park notice persist failed {rid}: {e}")
+            return True
         partial = bool(notice.get("partial"))
         text = ("⚠️ بخشی از جوابم رسید ولی بقیه‌اش ارسال نشد و "
                 "کنار گذاشته شد؛ لطفاً پیامت رو دوباره بفرست."
@@ -1180,31 +1284,31 @@ class Daemon:
         try:
             sent = self.send_text(
                 chat_id, text, reply_markup=REPLY_BUTTONS,
-                idempotency_key=f"park-notice-{path.stem}")
+                idempotency_key=f"park-notice-{rid}")
         except Exception as e:
-            self.log(f"park notice failed {path.stem}: "
+            self.log(f"park notice failed {rid}: "
                      f"{scrub(str(e), self.cfg.bot_token)[:160]}")
         if sent:
             notice["state"] = "notified"
             data["_park_notified"] = True
-            self.log(f"parked delivery notified {path.stem} "
-                     f"partial={partial}")
+            self.log(f"parked delivery notified {rid} partial={partial}")
         else:
             notice["attempts"] += 1
             if notice["attempts"] >= MAX_PARK_NOTICE_ATTEMPTS:
                 notice["state"] = "failed"
-                self.log(f"park notice gave up {path.stem} after "
+                self.log(f"park notice gave up {rid} after "
                          f"{notice['attempts']} attempts")
             else:
                 notice["state"] = "pending"
                 notice["next_try"] = time.time() + min(
                     2 ** notice["attempts"], 300)
-                self.log(f"park notice retry {path.stem} "
+                self.log(f"park notice retry {rid} "
                          f"attempt {notice['attempts']}")
         try:
             atomic_write(path, data)
         except OSError as e:
-            self.log(f"park notice persist failed {path.stem}: {e}")
+            self.log(f"park notice persist failed {rid}: {e}")
+        return True
 
     # -- conversation history (local only) --------------------------------
     def _history_entries(self) -> list[dict]:

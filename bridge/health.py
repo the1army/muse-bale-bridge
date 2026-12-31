@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -29,14 +31,34 @@ def health() -> tuple[dict, int]:
     except OSError:
         hb_age = None
     alive = daemon_alive(base)
-    _failed = list((queue.dir / "failed").glob("*.json"))
+    # Parked-notice counts without parsing every (possibly large)
+    # parked payload: scan names with scandir and read only the
+    # head+tail window where the notice record lives.
+    _failed = []
     _notice_pending = _notice_failed = 0
-    for _f in _failed:
+    _state_re = re.compile(rb'"_park_notice"\s*:\s*\{[^}]*?"state"\s*:\s*"(\w+)"')
+    try:
+        _entries = list(os.scandir(queue.dir / "failed"))
+    except OSError:
+        _entries = []
+    for _e in _entries:
+        if not _e.name.endswith(".json") or not _e.is_file():
+            continue
+        _failed.append(_e.name)
+        _st = None
         try:
-            _d = json.loads(_f.read_text(encoding="utf-8"))
-            _st = (_d.get("_park_notice") or {}).get("state") \
-                if isinstance(_d, dict) else None
-        except Exception:
+            with open(_e.path, "rb") as _fh:
+                _head = _fh.read(65536)
+                _fh.seek(0, os.SEEK_END)
+                _size = _fh.tell()
+                if _size > 65536:
+                    _fh.seek(max(65536, _size - 65536))
+                    _tail = _fh.read(65536)
+                else:
+                    _tail = b""
+            _m = _state_re.search(_head) or _state_re.search(_tail)
+            _st = _m.group(1).decode() if _m else None
+        except OSError:
             _st = None
         _notice_pending += _st in ("pending", "sending")
         _notice_failed += _st == "failed"

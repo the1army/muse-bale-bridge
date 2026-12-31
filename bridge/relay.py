@@ -55,8 +55,11 @@ def make_client(cfg, log=lambda msg: None):
     """RelayClient in relay mode, direct BaleClient otherwise."""
     if getattr(cfg, "relay_enabled", False):
         return RelayClient(cfg, log=log)
-    return BaleClient(cfg.bot_token, log=log,
-                      max_upload_bytes=cfg.max_upload_mb * 1024 * 1024)
+    return BaleClient(
+        cfg.bot_token, log=log,
+        max_upload_bytes=cfg.max_upload_mb * 1024 * 1024,
+        download_retry_seconds=int(
+            getattr(cfg, "download_retry_seconds", 1800) or 0))
 
 
 def connect_tunnel(host: str, port: int, timeout: float,
@@ -122,6 +125,8 @@ class RelayClient:
         self.max_retries = max_retries
         self.backoff_base = backoff_base
         self.max_upload_bytes = cfg.max_upload_mb * 1024 * 1024
+        self.download_retry_seconds = int(
+            getattr(cfg, "download_retry_seconds", 1800) or 0)
         # transport(method, url, headers, body_bytes|None, timeout)
         #   -> (status, raw_bytes); injectable for offline tests.
         self._transport = transport or self._urllib_transport
@@ -438,11 +443,15 @@ class RelayClient:
 
     _SEGMENT_BYTES = 2 * 1024 * 1024
 
-    def _download_segment(self, file_id: str, start: int, end: int,
-                          max_bytes: int):
-        """One signed byte-range segment. Returns (data, total_size)
-        or an error dict. A segment is accepted only whole: declared
-        length present and received bytes exactly matching it."""
+    def _download_segment_to(self, file_id: str, start, end,
+                             max_bytes: int, out_path: Path):
+        """One signed byte-range segment, streamed to ``out_path``.
+
+        Returns (bytes_written, total_size) or an error dict. A
+        segment is accepted only whole: declared length present and
+        received bytes exactly matching it. Bytes land on disk chunk
+        by chunk, never as one in-memory blob, so a 20 MB file does
+        not sit in RAM (whole or in parallel parts)."""
         conn, parts = self._connection(timeout=600)
         params = {"file_id": file_id}
         if start is not None:
@@ -482,24 +491,26 @@ class RelayClient:
             if total_size > max_bytes:
                 return {"ok": False,
                         "description": f"file too large ({total_size} bytes)"}
-            chunks = []
             total = 0
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > int(declared):
-                    return {"ok": False,
-                            "description": "relay download truncated "
-                                           f"({total}/{declared} bytes)"}
-                chunks.append(chunk)
+            with open(out_path, "wb") as f:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > int(declared):
+                        return {"ok": False,
+                                "description": "relay download truncated "
+                                               f"({total}/{declared} bytes)"}
+                    f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
             if total != int(declared):
                 # Cut mid-stream: a partial file must never land.
                 return {"ok": False,
                         "description": "relay download truncated "
                                        f"({total}/{declared} bytes)"}
-            return b"".join(chunks), total_size
+            return total, total_size
         except Exception as e:
             return {"ok": False,
                     "description": scrub(
@@ -508,85 +519,151 @@ class RelayClient:
         finally:
             conn.close()
 
-    def download_file(self, file_id: str, dest: Path, max_bytes: int) -> dict:
-        # The Worker buffers the whole bounded file before replying
-        # (Bale ignores Range), so a large inbound file can be silent
-        # for minutes while Bale serves it slowly; the segment socket
-        # timeout above matches the Worker fetch timeout. A cut or
-        # truncated attempt is retried whole -- integrity is verified
-        # per attempt, so a partial file still never lands.
+    @staticmethod
+    def _download_retryable(desc: str) -> bool:
+        return ("truncated" in desc
+                or desc.startswith("relay download:")
+                or "range-not-supported" not in desc
+                and desc.startswith("HTTP 5"))
+
+    def download_file(self, file_id: str, dest: Path, max_bytes: int,
+                      progress=None, should_continue=None) -> dict:
+        """Download with a long background retry window.
+
+        Bale ignores Range, so a cut transfer restarts from byte 0;
+        instead of giving up after a few quick tries, the daemon
+        keeps retrying the whole file with backoff for up to
+        ``download_retry_seconds`` (default 30 minutes). This is
+        daemon code only -- no worker wakes and no tokens burn while
+        it retries. ``progress(attempt, wait_seconds)`` reports each
+        retry (the daemon shows it in the status bubble);
+        ``should_continue()`` returning False (owner pressed cancel)
+        stops the loop between attempts. Integrity is verified per
+        attempt, so a partial file still never lands."""
+        window = max(0, int(getattr(self, "download_retry_seconds", 0)
+                            or 0))
+        deadline = time.monotonic() + window
+        attempt = 0
         last = None
-        for attempt in range(3):
+        while True:
+            attempt += 1
             last = self._download_file_once(file_id, dest, max_bytes)
             if last.get("ok"):
+                if attempt > 1:
+                    self._log(f"relay download ok on attempt {attempt}")
                 return last
             desc = str(last.get("description") or "")
-            if not ("truncated" in desc or desc.startswith("relay download:")):
+            if not self._download_retryable(desc):
                 return last
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))
-        return last
+            if should_continue is not None and not should_continue():
+                return {**last, "cancelled": True}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if attempt > 1:
+                    self._log(f"relay download gave up after {attempt} "
+                              f"attempts: {desc}")
+                return last
+            # Backoff 5s, 10s, 20s, 40s, then 60s, with jitter;
+            # never sleep past the window.
+            wait = min(5.0 * (2 ** min(attempt - 1, 4)), 60.0)
+            wait += random.uniform(0, wait * 0.25)
+            wait = min(wait, remaining)
+            self._log(f"relay download attempt {attempt} failed "
+                      f"({desc}); retrying in {wait:.0f}s")
+            if progress is not None:
+                try:
+                    progress(attempt + 1, wait)
+                except Exception:
+                    pass
+            self._sleep(wait)
+            if should_continue is not None and not should_continue():
+                return {**last, "cancelled": True}
 
     def _download_file_once(self, file_id: str, dest: Path,
                             max_bytes: int) -> dict:
         if not self.base or not self.secret:
             return {"ok": False, "description": "relay not configured"}
-        seg = self._SEGMENT_BYTES
-        first = self._download_segment(file_id, 0, seg - 1, max_bytes)
-        if isinstance(first, dict):
-            if first.get("description") == "range-not-supported":
-                # Bale's file server ignores Range; the Worker then
-                # buffers the whole bounded file and sends it with a
-                # known length instead of a long cut-prone stream.
-                first = self._download_segment(
-                    file_id, None, None, max_bytes)
-            if isinstance(first, dict):
-                return first
-        data, total_size = first
-        parts_data = [data]
-        if total_size > len(data):
-            # Large file: remaining segments in parallel. A single
-            # streamed download can be throttled or cut well before
-            # 20 MB; segments are short and individually verified,
-            # each retried once.
-            from concurrent.futures import ThreadPoolExecutor
-            ranges = [(s, min(s + seg, total_size) - 1)
-                      for s in range(len(data), total_size, seg)]
-
-            def fetch(rng):
-                for _ in range(2):
-                    out = self._download_segment(
-                        file_id, rng[0], rng[1], max_bytes)
-                    if not isinstance(out, dict):
-                        return out[0]
-                return out
-
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                results = list(pool.map(fetch, ranges))
-            for out in results:
-                if isinstance(out, dict):
-                    return out
-                parts_data.append(out)
-        blob = b"".join(parts_data)
-        if len(blob) != total_size:
-            return {"ok": False,
-                    "description": "relay download truncated "
-                                   f"({len(blob)}/{total_size} bytes)"}
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+        token = uuid.uuid4().hex[:8]
+        tmp = dest.with_name(f".{dest.name}.{token}.tmp")
+        part_paths: list[Path] = []
+
+        def part_path(idx: int) -> Path:
+            p = dest.with_name(f".{dest.name}.{token}.part{idx}")
+            part_paths.append(p)
+            return p
+
         try:
-            with open(tmp, "wb") as f:
-                f.write(blob)
-                f.flush()
-                os.fsync(f.fileno())
+            seg = self._SEGMENT_BYTES
+            first_path = part_path(0)
+            first = self._download_segment_to(
+                file_id, 0, seg - 1, max_bytes, first_path)
+            if isinstance(first, dict):
+                if first.get("description") == "range-not-supported":
+                    # Bale's file server ignores Range; the Worker then
+                    # buffers the whole bounded file and sends it with a
+                    # known length instead of a long cut-prone stream.
+                    first = self._download_segment_to(
+                        file_id, None, None, max_bytes, first_path)
+                if isinstance(first, dict):
+                    return first
+            first_len, total_size = first
+            ordered = [first_path]
+            if total_size > first_len:
+                # Large file: remaining segments in parallel, each
+                # streamed to its own part file. A single streamed
+                # download can be throttled or cut well before 20 MB;
+                # segments are short and individually verified, each
+                # retried once.
+                from concurrent.futures import ThreadPoolExecutor
+                ranges = [(s, min(s + seg, total_size) - 1)
+                          for s in range(first_len, total_size, seg)]
+                paths = [part_path(i + 1) for i in range(len(ranges))]
+
+                def fetch(item):
+                    (rng, path) = item
+                    out = None
+                    for _ in range(2):
+                        out = self._download_segment_to(
+                            file_id, rng[0], rng[1], max_bytes, path)
+                        if not isinstance(out, dict):
+                            return out
+                    return out
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    results = list(pool.map(fetch, zip(ranges, paths)))
+                for out in results:
+                    if isinstance(out, dict):
+                        return out
+                ordered.extend(paths)
+            # Assemble by streaming copy; verify the exact total.
+            written = 0
+            with open(tmp, "wb") as out_f:
+                for p in ordered:
+                    with open(p, "rb") as in_f:
+                        while True:
+                            chunk = in_f.read(256 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            out_f.write(chunk)
+                out_f.flush()
+                os.fsync(out_f.fileno())
+            if written != total_size:
+                return {"ok": False,
+                        "description": "relay download truncated "
+                                       f"({written}/{total_size} bytes)"}
             tmp.replace(dest)
+            return {"ok": True, "path": str(dest), "bytes": written}
         except Exception as e:
-            tmp.unlink(missing_ok=True)
             return {"ok": False,
                     "description": scrub(
                         f"relay download: {type(e).__name__}",
                         self.secret)[:200]}
-        return {"ok": True, "path": str(dest), "bytes": len(blob)}
+        finally:
+            tmp.unlink(missing_ok=True)
+            for p in part_paths:
+                p.unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------ WebSocket

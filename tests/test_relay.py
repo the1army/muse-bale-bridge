@@ -398,7 +398,9 @@ class _FakeConn:
         pass
 
 
-dl_client = RelayClient(cfg, transport=transport_ok)
+dl_client = RelayClient(cfg, transport=transport_ok,
+                        sleep=lambda s: None)
+dl_client.download_retry_seconds = 0  # refusal tests: no retry window
 dl_client.secret = "d" * 40
 dest = TMP / "media" / "voice.ogg"
 dl_client._connection = lambda timeout: (
@@ -504,7 +506,8 @@ check("upload signed + streamed whole file",
 
 
 # -- slow large download: long socket timeout + whole-file retry -------------
-retry_client = RelayClient(cfg, transport=transport_ok)
+retry_client = RelayClient(cfg, transport=transport_ok,
+                           sleep=lambda s: None)
 retry_client.secret = "r" * 40
 _attempts = {"n": 0, "timeouts": []}
 def _retry_conn(timeout):
@@ -523,5 +526,44 @@ check("truncated download retried whole and lands complete",
       and _attempts["n"] == 2)
 check("download socket timeout covers slow buffered transfer",
       _attempts["timeouts"] and min(_attempts["timeouts"]) >= 600)
+
+
+# -- long background retry: progress, cancel, window -------------------------
+check("download retry window defaults to 30 minutes",
+      make_cfg(bot_token="123456:abcdefghijklmnopqrstuvwxyz0123456789")
+      .download_retry_seconds == 1800)
+long_client = RelayClient(cfg, transport=transport_ok,
+                          sleep=lambda s: None)
+long_client.secret = "l" * 40
+long_attempts = {"n": 0}
+def _long_conn(timeout):
+    long_attempts["n"] += 1
+    if long_attempts["n"] <= 4:
+        return (_FakeConn(_FakeResp([b"x" * 40], "100")),
+                type("P", (), {"path": ""})())
+    return (_FakeConn(_FakeResp([b"x" * 100], "100")),
+            type("P", (), {"path": ""})())
+long_client._connection = _long_conn
+progress_seen = []
+res = long_client.download_file(
+    "file-id-4", TMP / "media" / "long.bin", 20 * 1024 * 1024,
+    progress=lambda attempt, wait: progress_seen.append(attempt))
+check("cut download keeps retrying past 3 attempts and lands",
+      res["ok"] is True and long_attempts["n"] == 5)
+check("each retry is reported for the status bubble",
+      progress_seen == [2, 3, 4, 5])
+
+cancel_client = RelayClient(cfg, transport=transport_ok,
+                            sleep=lambda s: None)
+cancel_client.secret = "c" * 40
+cancel_client._connection = lambda timeout: (
+    _FakeConn(_FakeResp([b"x" * 40], "100")),
+    type("P", (), {"path": ""})())
+res = cancel_client.download_file(
+    "file-id-5", TMP / "media" / "cancel.bin", 20 * 1024 * 1024,
+    should_continue=lambda: False)
+check("owner cancel stops the download retry loop",
+      res["ok"] is False and res.get("cancelled") is True
+      and not (TMP / "media" / "cancel.bin").exists())
 
 print(f"ALL PASS ({PASS} checks)")

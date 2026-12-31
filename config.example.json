@@ -44,6 +44,7 @@
     "history_limit": 10,
     "max_claim_attempts": 3,
     "max_download_mb": 20,
+    "download_retry_seconds": 1800,
     "max_upload_mb": 20,
     "max_workers": 2,
     "multi_user": false,

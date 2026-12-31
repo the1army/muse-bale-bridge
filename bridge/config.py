@@ -75,6 +75,11 @@ class Config:
     batch_max_chars: int = 20000
     max_claim_attempts: int = 3
     max_download_mb: int = 20
+    # Background retry window for a cut/truncated inbound download
+    # (seconds, 0 = single attempt). The daemon keeps retrying the
+    # whole file with backoff inside this window -- no worker/token
+    # involved -- and the status bubble shows the attempt number.
+    download_retry_seconds: int = 1800
     max_upload_mb: int = 20
     max_workers: int = 2
     claim_lease_seconds: int = 300
@@ -226,6 +231,7 @@ def validate(cfg: Config) -> Config:
                         ("thinking_auto_update_seconds", 0, 3600),
                         ("usage_refresh_seconds", 0, 86400),
                         ("max_download_mb", 1, 100), ("max_upload_mb", 1, 200),
+                        ("download_retry_seconds", 0, 3600),
                         ("max_workers", 1, 32), ("claim_lease_seconds", 60, 86400),
                         ("poll_timeout_seconds", 0, 50)):
         v = getattr(cfg, key)

@@ -79,7 +79,8 @@ class BaleClient:
     def __init__(self, token: str, *, max_retries: int = 4,
                  backoff_base: float = 1.0, sleep=time.sleep,
                  opener=None, log=lambda msg: None,
-                 max_upload_bytes: int = 20 * 1024 * 1024):
+                 max_upload_bytes: int = 20 * 1024 * 1024,
+                 download_retry_seconds: int = 1800):
         self.token = token
         self._surrogate_cache: tuple[float, str] | None = None
         self.max_retries = max_retries
@@ -88,6 +89,7 @@ class BaleClient:
         self._opener = opener or urllib.request.urlopen
         self._log = log
         self.max_upload_bytes = max_upload_bytes
+        self.download_retry_seconds = int(download_retry_seconds or 0)
 
     def _current_token(self) -> str:
         """Resolve a fresh Muse surrogate per call (60s cache).
@@ -308,33 +310,111 @@ class BaleClient:
                          multipart=(b"".join(parts),
                                     f"multipart/form-data; boundary={boundary}"))
 
-    def download_file(self, file_id: str, dest: Path, max_bytes: int) -> dict:
-        """getFile + bounded download. Returns {ok, path|description}."""
+    def download_file(self, file_id: str, dest: Path, max_bytes: int,
+                      progress=None, should_continue=None) -> dict:
+        """getFile + bounded download, streamed to disk.
+
+        A cut/truncated transfer is retried whole with backoff for
+        up to ``download_retry_seconds`` (default 30 minutes) in the
+        daemon -- no worker/token involved. ``progress(attempt,
+        wait_seconds)`` reports retries; ``should_continue()``
+        returning False (owner cancel) stops between attempts. The
+        received size must match getFile's file_size (or the
+        Content-Length when file_size is absent); a partial file
+        never lands. Returns {ok, path|description}."""
+        window = max(0, int(getattr(self, "download_retry_seconds", 0)
+                            or 0))
+        deadline = time.monotonic() + window
+        attempt = 0
+        last: dict = {"ok": False, "description": "not attempted"}
+        while True:
+            attempt += 1
+            last, retryable = self._download_file_once(
+                file_id, dest, max_bytes)
+            if last.get("ok") or not retryable:
+                return last
+            if should_continue is not None and not should_continue():
+                return {**last, "cancelled": True}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return last
+            wait = min(5.0 * (2 ** min(attempt - 1, 4)), 60.0)
+            wait += random.uniform(0, wait * 0.25)
+            wait = min(wait, remaining)
+            self._log(f"download attempt {attempt} failed "
+                      f"({last.get('description')}); "
+                      f"retrying in {wait:.0f}s")
+            if progress is not None:
+                try:
+                    progress(attempt + 1, wait)
+                except Exception:
+                    pass
+            self._sleep(wait)
+            if should_continue is not None and not should_continue():
+                return {**last, "cancelled": True}
+
+    def _download_file_once(self, file_id: str, dest: Path,
+                            max_bytes: int):
+        """One attempt. Returns (result, retryable)."""
         info = self.call("getFile", {"file_id": file_id}, timeout=20)
         if not info.get("ok"):
-            return {"ok": False, "description": info.get("description", "getFile failed")}
+            desc = info.get("description", "getFile failed")
+            code = info.get("error_code")
+            retryable = bool(info.get("network_error")) or code == 429 \
+                or (isinstance(code, int) and code >= 500)
+            return {"ok": False, "description": desc}, retryable
         result = info.get("result") or {}
         size = result.get("file_size") or 0
         if size and size > max_bytes:
-            return {"ok": False, "description": f"file too large ({size} bytes)"}
+            return {"ok": False,
+                    "description": f"file too large ({size} bytes)"}, False
         file_path = result.get("file_path")
         if not isinstance(file_path, str) or not file_path.strip():
-            return {"ok": False, "description": "getFile returned no file_path"}
+            return {"ok": False,
+                    "description": "getFile returned no file_path"}, False
         try:
             url = build_file_url(self._current_token(), file_path)
         except Exception as e:
             return {"ok": False,
-                    "description": scrub(str(e), self.token)[:200]}
-        try:
-            with self._opener(urllib.request.Request(url), timeout=60) as r:
-                data = r.read(max_bytes + 1)
-        except Exception as e:
-            return {"ok": False, "description": scrub(str(e), self.token)[:200]}
-        if len(data) > max_bytes:
-            return {"ok": False, "description": "file too large (downloaded)"}
+                    "description": scrub(str(e), self.token)[:200]}, False
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(dest)
-        return {"ok": True, "path": str(dest), "bytes": len(data)}
-
+        try:
+            written = 0
+            with self._opener(urllib.request.Request(url),
+                              timeout=180) as r:
+                declared = None
+                headers = getattr(r, "headers", None)
+                if headers is not None:
+                    raw_len = headers.get("Content-Length")
+                    if raw_len and str(raw_len).isdigit():
+                        declared = int(raw_len)
+                expected = size or declared
+                with open(tmp, "wb") as f:
+                    while True:
+                        chunk = r.read(256 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            return {"ok": False,
+                                    "description": "file too large "
+                                                   "(downloaded)"}, False
+                        f.write(chunk)
+                    f.flush()
+                    import os as _os
+                    _os.fsync(f.fileno())
+            if expected and written != expected:
+                return {"ok": False,
+                        "description": "download truncated "
+                                       f"({written}/{expected} bytes)"}, True
+            tmp.replace(dest)
+            return {"ok": True, "path": str(dest),
+                    "bytes": written}, False
+        except Exception as e:
+            return {"ok": False,
+                    "description": scrub(
+                        f"download: {type(e).__name__}",
+                        self.token)[:200]}, True
+        finally:
+            tmp.unlink(missing_ok=True)

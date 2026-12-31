@@ -1574,7 +1574,8 @@ class Daemon:
                 if not any(k in m for k in MEDIA_KINDS):
                     continue
                 try:
-                    item = self.download_media(m, f"{rid}-{idx}")
+                    item = self.download_media(
+                        m, f"{rid}-{idx}", status_rid=rid)
                 except Exception as e:
                     item = {"kind": "media",
                             "error": f"download failed: {type(e).__name__}"}
@@ -1609,8 +1610,13 @@ class Daemon:
             return
         self.log(f"media ready {rid}: {media.get('kind')}")
 
-    def download_media(self, msg, rid) -> dict:
-        """Download the largest/best variant of photo/voice/video/file."""
+    def download_media(self, msg, rid, status_rid=None) -> dict:
+        """Download the largest/best variant of photo/voice/video/file.
+
+        Large/cut downloads retry in this daemon for up to
+        ``download_retry_seconds`` (no worker/token); the status
+        bubble shows the attempt so a long download never looks
+        stuck, and the owner's cancel stops the retry loop."""
         kind = next((k for k in MEDIA_KINDS if k in msg), None)
         if not kind:
             return {"kind": "none"}
@@ -1623,8 +1629,31 @@ class Daemon:
         if kind == "document" and obj.get("file_name"):
             ext = Path(obj["file_name"]).suffix[:10] or ext
         dest = self.queue.dir / "media" / f"{rid}-{kind}{ext}"
+        srid = status_rid or rid
+        fa = lambda n: str(n).translate(  # noqa: E731
+            str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+        def progress(attempt, wait):
+            self.update_status(
+                srid, f"⏳ دارم فایل رو می‌گیرم… تلاش {fa(attempt)}"
+                      f" (مسیر قطع شد، خودم دوباره تلاش می‌کنم)")
+
+        size = obj.get("file_size") or 0
+        if isinstance(size, int) and size >= 5 * 1024 * 1024:
+            mb = fa(max(1, round(size / (1024 * 1024))))
+            self.update_status(
+                srid, f"⏳ دارم فایل {mb} مگابایتی رو می‌گیرم…")
+        import inspect
+        kwargs = {}
+        if "progress" in inspect.signature(
+                self.client.download_file).parameters:
+            kwargs = {
+                "progress": progress,
+                "should_continue":
+                    lambda: not self.queue.is_cancelled(srid)}
         r = self.client.download_file(
-            obj["file_id"], dest, self.cfg.max_download_mb * 1024 * 1024)
+            obj["file_id"], dest,
+            self.cfg.max_download_mb * 1024 * 1024, **kwargs)
         if not r.get("ok"):
             return {"kind": kind, "error": r.get("description", "download failed"),
                     "file_id": obj["file_id"]}

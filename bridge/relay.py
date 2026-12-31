@@ -249,7 +249,7 @@ class RelayClient:
     # -- convenience (payloads identical to BaleClient) ------------------
     def send_message(self, chat_id: int, text: str, *, thread=None,
                      reply_to=None, reply_markup=None,
-                     rich: bool = False) -> dict:
+                     rich: bool = False, idempotency_key=None) -> dict:
         chunks = split_text(text, limit=4096)
         result: dict = {"ok": False, "description": "not attempted"}
         for i, chunk in enumerate(chunks):
@@ -260,8 +260,10 @@ class RelayClient:
                 payload["reply_to_message_id"] = reply_to
             if reply_markup is not None and i == len(chunks) - 1:
                 payload["reply_markup"] = reply_markup
-            result = self.call("sendMessage", payload, timeout=20,
-                               retry_only_429=True)
+            result = self.call(
+                "sendMessage", payload, timeout=20, retry_only_429=True,
+                idempotency_key=(f"{idempotency_key}-chunk-{i}"
+                                 if idempotency_key else None))
             if not result.get("ok"):
                 if i:
                     result = {**result, "partial": True, "chunks_sent": i}
@@ -331,7 +333,8 @@ class RelayClient:
 
     def send_file(self, chat_id: int, kind: str, path: Path, *,
                   caption: str | None = None, thread=None,
-                  reply_markup=None, rich: bool = False) -> dict:
+                  reply_markup=None, rich: bool = False,
+                  idempotency_key=None) -> dict:
         method = {"photo": "sendPhoto", "voice": "sendVoice",
                   "audio": "sendAudio", "video": "sendVideo",
                   "animation": "sendAnimation"}.get(kind, "sendDocument")
@@ -364,7 +367,7 @@ class RelayClient:
         cap = truncate_caption(caption) if caption else None
         query = {"method": method, "chat_id": chat_id,
                  "filename": re.sub(r'["\r\n\\/]', "_", path.name) or "file",
-                 "idempotency_key": uuid.uuid4().hex}
+                 "idempotency_key": idempotency_key or uuid.uuid4().hex}
         if cap:
             query["caption"] = cap if rich else escape_bale_markdown(cap)
         if reply_markup is not None:

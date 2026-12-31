@@ -198,7 +198,7 @@ class BaleClient:
     # -- convenience ----------------------------------------------------
     def send_message(self, chat_id: int, text: str, *, thread=None,
                      reply_to=None, reply_markup=None,
-                     rich: bool = False) -> dict:
+                     rich: bool = False, idempotency_key=None) -> dict:
         """Bale sendMessage: chat_id/text/reply_to_message_id/reply_markup.
         No parse_mode is documented; plain text is Markdown-neutralised
         unless rich=True (worker explicitly wants Bale Markdown).
@@ -269,7 +269,8 @@ class BaleClient:
 
     def send_file(self, chat_id: int, kind: str, path: Path, *,
                   caption: str | None = None, thread=None,
-                  reply_markup=None, rich: bool = False) -> dict:
+                  reply_markup=None, rich: bool = False,
+                  idempotency_key=None) -> dict:
         """kind: photo | voice | audio | video | document | animation."""
         method = {"photo": "sendPhoto", "voice": "sendVoice",
                   "audio": "sendAudio", "video": "sendVideo",

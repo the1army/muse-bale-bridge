@@ -218,6 +218,38 @@ check("attachment in outbox ok",
       daemon.validate_attachment(str(outbox / "ok.txt"))[1] is None)
 check("config attachment blocked",
       daemon.validate_attachment(str(TMP / "config.json"))[0] is None)
+# regression: hook schema says "path under outbox/", so a worker writes
+# "outbox/<file>"; that must not resolve to outbox/outbox/<file> and
+# silently park the whole reply (live incident, 2026-12-31).
+check("attachment outbox/<file> relative ok",
+      daemon.validate_attachment("outbox/ok.txt")[1] is None)
+check("attachment bare <file> relative ok",
+      daemon.validate_attachment("ok.txt")[1] is None)
+check("attachment traversal still blocked",
+      daemon.validate_attachment("outbox/../config.json")[0] is None)
+# a parked invalid reply must notify the owner, never vanish silently
+sent.clear()
+_bad_rid = str(uuid.uuid4())
+atomic_write(daemon.queue.request_path(_bad_rid),
+             {"id": _bad_rid, "chat_id": 111, "user_id": 111})
+atomic_write(daemon.queue.reply_path(_bad_rid),
+             {"text": "x", "attachments": [
+                 {"type": "photo", "file_path": "outbox/missing.jpg"}]})
+daemon.deliver_file(daemon.queue.reply_path(_bad_rid), is_reply=True)
+check("missing attachment retries, not parked at once",
+      daemon.queue.reply_path(_bad_rid).exists() and not sent)
+_saved = load_json(daemon.queue.reply_path(_bad_rid))
+_saved["_delivery"]["attempts"] = 5
+_saved["_delivery"]["next_try"] = 0
+atomic_write(daemon.queue.reply_path(_bad_rid), _saved)
+daemon.deliver_file(daemon.queue.reply_path(_bad_rid), is_reply=True)
+check("parked invalid reply notifies owner",
+      (daemon.queue.dir / "failed" / f"{_bad_rid}.json").exists()
+      and any(m == "sendMessage" and "کنار گذاشته شد" in p.get("text", "")
+              for m, p in sent))
+_n = len(sent)
+daemon.sweep_parked()
+check("park notice exactly once across sweeps", len(sent) == _n)
 # /status + /ping commands answer directly, never queue
 sent.clear()
 daemon.handle_message({"chat": {"id": 111}, "from": {"id": 111},
@@ -519,8 +551,10 @@ bad_att = d5.queue.dir / "outbound" / f"{uuid.uuid4()}.json"
 atomic_write(bad_att, {"chat_id": 111, "text": "hi",
                        "attachments": [{"file_path": "/etc/passwd"}]})
 d5.deliver_file(bad_att, is_reply=False)
-check("bad attachment pre-validated, nothing sent",
-      not sent and (d5.queue.dir / "failed" / bad_att.name).exists())
+check("bad attachment pre-validated, payload not sent, notice sent",
+      not any(p.get("text") == "hi" for _, p in sent)
+      and any("کنار گذاشته شد" in p.get("text", "") for _, p in sent)
+      and (d5.queue.dir / "failed" / bad_att.name).exists())
 
 att_file = TMP / "d-deliver" / "outbox" / "a.txt"
 att_file.write_text("data")
@@ -1237,5 +1271,53 @@ try:
 except ValueError:
     _ok = True
 check("attachment count capped at 10", _ok)
+
+
+# --- v1.5.4 Sama gaps: path forms, symlink, late file, durable notice ---
+for _form in ("sandbox://workspace/outbox/ok.txt", "file:///tmp/ok.txt",
+              "C:\\tmp\\ok.txt"):
+    check(f"unsupported path form rejected {_form[:12]}",
+          daemon.validate_attachment(_form)[0] is None)
+_link = outbox / "escape.txt"
+try:
+    _link.symlink_to(TMP / "config.json")
+except FileExistsError:
+    pass
+check("symlink escaping attachment_root blocked",
+      daemon.validate_attachment("outbox/escape.txt")[0] is None)
+_fa = outbox / "فایل تست.txt"
+_fa.write_text("x")
+check("persian spaced filename ok",
+      daemon.validate_attachment("outbox/فایل تست.txt")[1] is None)
+# late-appearing file: first attempt retries, then delivery succeeds
+sent.clear()
+_late_rid = str(uuid.uuid4())
+atomic_write(daemon.queue.request_path(_late_rid),
+             {"id": _late_rid, "chat_id": 111, "user_id": 111})
+atomic_write(daemon.queue.reply_path(_late_rid),
+             {"text": "x", "attachments": [
+                 {"type": "photo", "file_path": "outbox/late.jpg"}]})
+daemon.deliver_file(daemon.queue.reply_path(_late_rid), is_reply=True)
+(outbox / "late.jpg").write_text("img")
+_saved = load_json(daemon.queue.reply_path(_late_rid))
+_saved["_delivery"]["next_try"] = 0
+atomic_write(daemon.queue.reply_path(_late_rid), _saved)
+daemon.deliver_file(daemon.queue.reply_path(_late_rid), is_reply=True)
+check("late-appearing attachment delivered on retry",
+      not daemon.queue.reply_path(_late_rid).exists()
+      and any(m == "sendFile" for m, _ in sent))
+# durable notice survives a fresh daemon (restart) and fires once
+sent.clear()
+_notice_rid = str(uuid.uuid4())
+_np = daemon.queue.dir / "failed" / f"{_notice_rid}.json"
+atomic_write(_np, {"chat_id": 111, "_parked_reason": "invalid-payload",
+                   "_park_notice": {"state": "pending", "chat_id": 111,
+                                    "partial": True, "attempts": 0,
+                                    "next_try": 0}})
+daemon.sweep_parked()
+daemon.sweep_parked()
+check("durable partial park notice exactly once",
+      sum(1 for m, p in sent if "بخشی از جوابم رسید" in p.get("text", "")) == 1
+      and load_json(_np)["_park_notice"]["state"] == "notified")
 
 print(f"ALL PASS ({PASS} checks)")

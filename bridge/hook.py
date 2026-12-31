@@ -66,7 +66,7 @@ def bridge_protocol(ids: list[str]) -> dict:
                      "true_meaning": "text sent as Bale Markdown as-is"},
             "attachments": {"type": "array", "item": {
                 "type": "photo|voice|video|document",
-                "file_path": "path under outbox/"}},
+                "file_path": "outbox/<file> (a bare <file> inside outbox/ also works)"}},
             "inline_keyboard": {"type": "array", "button_fields":
                                 ["text", "callback_data", "url"],
                                 "tap_delivery": "callback_query request"},

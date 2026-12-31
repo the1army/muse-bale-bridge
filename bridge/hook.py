@@ -1,6 +1,6 @@
 """Wake hook + daemon keepalive (Python; replaces the 397-line bash v1).
 
-Register with the agent scheduler every ~5 seconds. Each run:
+Run from a Muse hook about every 5 seconds. Each run:
   1. revives the daemon if its heartbeat is stale and no live pid exists
      (never spawns a second poller: the daemon flock is the guard),
   2. atomically claims up to max_workers pending requests (lease-based,

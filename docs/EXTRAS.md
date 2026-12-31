@@ -2,15 +2,15 @@
 
 All three are additive modules/scripts. Nothing in `bridge/daemon.py`
 or `bridge/bale.py` was changed; the queue file format only gains
-optional fields, so existing workers keep working unchanged.
+optional fields, so existing queue readers keep working unchanged.
 
 ## 1. Voice auto-transcription (`bridge/transcribe.py`)
 
 When a voice / audio / video-note message arrives, the transcript is
 added to the request file as `transcript` (+ `transcript_status`,
 `transcript_backend`) and merged into `text` as
-`[voice transcript] ...` after any caption, so the worker sees it
-without any contract change.
+`[voice transcript] ...` after any caption, so it is present in the
+request text.
 
 **No new paid key.** Backends, in `auto` order:
 
@@ -40,7 +40,7 @@ Timeout/size caps: `BRIDGE_TRANSCRIBE_TIMEOUT` (300s),
 
 ### Wiring it in
 
-Best (guaranteed before any worker claims the request — the hook
+Best (guaranteed before a request is claimed — the hook
 already skips `media_pending` requests): two lines in
 `Daemon._fill_media`, after the download, before
 `req["media_pending"] = False`:
@@ -59,9 +59,9 @@ python3 -m bridge.transcribe --watch --once     # cron / one pass
 
 The watcher enriches request files atomically and writes a
 `queue/media/<id>.transcript.txt` sidecar. Honest limit: without the
-daemon hook there is a race — a worker may claim a voice request
-before transcription finishes. Workers should re-read the request
-file (or check the sidecar) when `transcript_status` is absent.
+daemon hook there is a race — a voice request may be claimed before
+transcription finishes. The sidecar file records the transcript when
+`transcript_status` is absent from the request.
 The watcher never resurrects a delivered/deleted request and skips
 requests that already have a reply.
 

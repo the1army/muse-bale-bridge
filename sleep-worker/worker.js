@@ -7,7 +7,7 @@
 //         Bale has no webhook secret header, so the secret is the
 //         last URL path segment; it is never logged or returned.
 //         Updates queue in D1 and a wake email (NO message text,
-//         fixed template only) goes via Yahoo SMTP to Muse Mail, waking the agent.
+//         fixed template only) goes via Yahoo SMTP to Muse Mail.
 //         The daemon's first heartbeat deletes the webhook
 //         (reclaiming polling) and drains GET /queue.
 //
@@ -161,7 +161,7 @@ async function heartbeatAge(env, now) {
 
 // ------------------------------------------------------------- wake email
 export function wakeEmailContent(pending, claimed) {
-  // No message text, no chat/user ids: counts and instructions only.
+  // No message text and no chat/user ids; fixed template only.
   const reason = pending > 0 && claimed > 0 ? "pending+claimed"
     : claimed > 0 ? "claimed" : "pending";
   const subject = reason === "pending"

@@ -6,7 +6,7 @@ While this environment is awake the daemon long-polls Bale directly
 worker knows Muse is up. When the heartbeat stops (environment
 asleep), the worker arms the Bale webhook; updates queue in D1 and a
 wake email (no message text) goes to Muse Mail, which wakes the
-agent. On wake the daemon heartbeats again (the worker then deletes
+Muse environment. On wake the daemon heartbeats again (the worker then deletes
 the webhook, reclaiming polling) and drains the D1 queue into the
 normal local file queue via ``Daemon.handle_update``.
 

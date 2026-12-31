@@ -1,7 +1,7 @@
 """Durable file queue: atomic writes, claim leases, dedupe, tombstones.
 
-Layout (compatible with v1 so the worker contract is unchanged):
-  queue/requests/<id>.json   pending work for the agent worker
+Layout (compatible with v1):
+  queue/requests/<id>.json   pending requests
   queue/replies/<id>.json    worker answers, delivered by the daemon
   queue/claims/<id>.claim    lease files; mtime = lease heartbeat
   queue/outbound/<id>.json   proactive sends (no request needed)

@@ -8,7 +8,7 @@ Private bridge between the owner and their Muse on Bale
 ```
 Bale ──getUpdates long-poll──▶ daemon (run_daemon.py)
                                   │ queue/requests/<id>.json
-                    Muse hook every ~5s: bridge.hook claims + wakes worker
+                    Muse hook every ~5s: bridge.hook claims queued requests
                                   │ queue/replies/<id>.json (atomic)
 Bale ◀──sendMessage/sendFile── daemon
 ```
@@ -33,24 +33,24 @@ Bale ◀──sendMessage/sendFile── daemon
   (🏓 پینگ / 📊 وضعیت / 🪙 مصرف توکن ها / 🛑 لغو) rides local command
   replies and final delivered replies, so it stays in the client.
   Button labels map locally to `/ping` `/status` `/tokens` `/cancel`
-  and are never queued or wake the agent; a forwarded button label
-  queues as a normal forwarded message. Worker inline keyboards win
+  and are never queued or wake Muse; a forwarded button label
+  queues as a normal forwarded message. Reply inline keyboards win
   over the reply keyboard on the same message (one markup per
   message); the thinking placeholder carries no reply keyboard, so
   deleting it cannot drop the 2x2. `/tokens` is owner-only, runs
   `subscription-status status` in a coalescing background thread
-  (script only, no model), and replies in Persian with weekly/extra
+  (script only), and replies in Persian with weekly/extra
   usage; concurrent presses share one fetch and one reply per chat.
 - While a request is pending: typing indicator refreshed every 4s
   (Bale typing lasts ~6s) plus a thinking placeholder message
   (`thinking_text`, Persian by default) with an inline glass cancel
   button (`__cancel__`, handled locally like `/cancel`), deleted on
-  delivery. The worker edits that same bubble during long work via
+  delivery. That same bubble can be updated during long work via
   `python3 -m bridge.status <rid> "⏳ …"` (queue/status/<rid>.json,
   consumed by the daemon's 1s status loop; creates the bubble on
   demand if none is live), and the daemon auto-refreshes a stale
   bubble with elapsed time every `thinking_auto_update_seconds`
-  (default 60, 0 disables), preserving the worker's stage line. The
+  (default 60, 0 disables), preserving the current stage line. The
   sleep worker sends the bubble immediately on queueing and stores
   `status_message_id` in D1; the daemon adopts it on drain (orphan
   bubbles from merged/redelivered updates are deleted). The
@@ -69,13 +69,13 @@ Bale ◀──sendMessage/sendFile── daemon
   queue): the previous messages of the same user/chat (default max
   10 messages / 6000 chars) ride each request as `history`.
   Forwarded text and local commands are never recorded.
-- Worker failure recovery: each claim is a persisted attempt
+- Claim failure recovery: each claim is a persisted attempt
   (`_claim_attempts`); after `max_claim_attempts` (default 3) the
   request is parked in `queue/failed` with a reason, tombstoned so a
   late reply never sends, and the queue moves on.
 - Edited messages: queued text is replaced in place; an edit during
-  execution is recorded in `queue/edits/<id>.json` for the worker to
-  re-read before replying; edits after the answer are ignored.
+  execution is recorded in `queue/edits/<id>.json` until the reply is
+  delivered; edits after the answer are ignored.
 - Awake-only by default: while Muse sleeps, messages stay in Bale
   (last 2000 updates, 24h) and are answered on wake. The optional
   sleep wake-up path (`sleep_wake_enabled`, `sleep-worker/`,
@@ -83,7 +83,7 @@ Bale ◀──sendMessage/sendFile── daemon
   Worker + D1 queue + wake email mirroring muse-telegram-bridge:
   heartbeat lease 35s arms the Bale webhook (secret in URL path —
   Bale has no webhook secret header), local commands are answered
-  by the worker without waking the model, and the daemon reclaims
+  by the Worker without waking Muse, and the daemon reclaims
   polling (deleteWebhook) and drains the cloud queue on wake.
 
 ## Bale differences handled
@@ -107,7 +107,7 @@ Bale ◀──sendMessage/sendFile── daemon
   a reply JSON carrying a legacy `"reaction"` field is inert —
   text/attachments still deliver, a reaction-only reply succeeds
   silently with no API call. `queue_reactions` config is deprecated
-  and inert. Worker instruction no longer asks for reactions.
+  and inert.
 - No `parse_mode`, no chat menu button, no command scopes:
   `setMyCommands` sends only the single global `commands` list
   (start/help/status/ping/tokens/voice/cancel, Persian descriptions).
@@ -204,11 +204,11 @@ The hook revives a dead daemon (heartbeat stale + pid dead; flock
 prevents a second poller), so registering the hook is enough to keep
 the bridge up while Muse is awake. `bridge.hook` prints exactly one
 JSON object: `{"wake": false}` or
-`{"wake": true, "request_ids": [...], "instruction": "..."}`.
+`{"wake": true, "request_ids": [...]}`.
 `HOOK_RECHECK_MS` now defaults to `0` (no 4.5s busy-wait per poll;
 the Muse hook polls every ~5s anyway, so the silent path is cheap).
 
-Muse hook wrapper the main agent should register (poll ~5s):
+Example Muse hook wrapper registered by the owner (poll ~5s):
 
 ```bash
 #!/usr/bin/env bash
@@ -223,13 +223,10 @@ else
 fi
 ```
 
-Hook prompt for the worker: you are the owner's Muse; the wake payload's
-`instruction` is the full worker contract (claim heartbeat every
-60s, read `queue/requests/<id>.json`, atomic reply to
-`queue/replies/<id>.json`, answer in Bale only, Persian by default,
-no reaction field, attachments only under `outbox/`). After a
-successful reply write, the worker summary should just say it
-replied in Bale — do not repeat the reply in the main chat.
+Queue files use `queue/requests/<id>.json` for requests,
+`queue/claims/<id>.claim` for in-progress markers, and atomic
+`queue/replies/<id>.json` files for replies. Attachments are confined
+to `outbox/`.
 
 ## Proactive sends (scheduled-send shim)
 
@@ -254,7 +251,7 @@ python3 tests/test_extras.py      # transcribe/status panel/installer
 python3 tests/test_bale_shim.py   # send-bale shim + hook payload
 python3 tests/test_sleep_wake.py  # sleep sync client/drain/config
 node --test sleep-worker/tests/worker.test.mjs  # sleep worker
-# 306 Python checks + 15 worker tests at 1.4.0
+# 306 Python checks + 15 worker tests at 1.4.1
 ```
 
 ## Security review
@@ -293,7 +290,7 @@ the next poll from the saved offset.
 ## Versioning
 
 Semantic versioning: breaking change → major, new feature → minor,
-bug fix → patch. Current version: 1.4.0
+bug fix → patch. Current version: 1.4.1
 (`bridge/__init__.py: __version__`). Every update bumps the version
 by its importance and gets Persian notes in CHANGELOG.md (and a
 GitHub Release when the maintainer publishes one).

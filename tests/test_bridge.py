@@ -829,6 +829,95 @@ check("status edit failure falls back to delete+resend",
               for m, p in sent)
       and df._thinking["rid-fb"]["message_id"] == 7)
 
+# --- status bubble cleanup: late edit, delete failure, restart, races -------
+# Late status edit racing delivery: edit returns "message not found"
+# after clear_thinking deleted the bubble -> NO replacement bubble.
+class LateEditClient(MockClient):
+    daemon_ref = None
+    def call(self, method, payload=None, timeout=35, multipart=None, retries=None):
+        sent.append((method, payload))
+        if method == "editMessageText":
+            self.daemon_ref.clear_thinking("rid-late")
+            return {"ok": False, "description": "Bad Request: message not found"}
+        return {"ok": True, "result": {"message_id": 7}}
+dlate = fresh_daemon("d-status-late", client=LateEditClient())
+dlate.client.daemon_ref = dlate
+dlate.queue.put_request({"id": "rid-late", "chat_id": 111, "text": "x"})
+dlate._thinking["rid-late"] = {"chat_id": 111, "message_id": 42,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳ جمع‌بندی را آماده می‌کنم…",
+    "text": "⏳ جمع‌بندی را آماده می‌کنم…", "custom": True}
+sent.clear()
+check("late status edit after delivery never resurrects bubble",
+      dlate.update_status("rid-late", "⏳ جمع‌بندی را آماده می‌کنم… (۲)") is False
+      and not any(m == "sendMessage" for m, _ in sent)
+      and "rid-late" not in dlate._thinking
+      and load_json(TMP / "d-status-late" / "status_cleanup.json") == [])
+check("status update for finished request is dropped",
+      dlate.update_status("rid-late", "⏳ هنوز") is False
+      and not any(m == "sendMessage" for m, _ in sent))
+
+# Delete failure: id persisted before/without confirmation, retried
+# after a restart until Bale confirms; reply is never re-sent.
+class DeleteFailClient(MockClient):
+    def call(self, method, payload=None, timeout=35, multipart=None, retries=None):
+        sent.append((method, payload))
+        if method == "deleteMessage":
+            return {"ok": False, "network_error": True,
+                    "description": "relay unreachable: RemoteDisconnected"}
+        return {"ok": True, "result": {"message_id": 7}}
+ddel = fresh_daemon("d-status-delete", client=DeleteFailClient())
+ddel._thinking["rid-del"] = {"chat_id": 111, "message_id": 4242,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳", "text": "⏳", "custom": True}
+ddel.clear_thinking("rid-del")
+persisted = load_json(TMP / "d-status-delete" / "status_cleanup.json")
+check("failed bubble delete persists id for retry",
+      len(persisted) == 1 and persisted[0]["message_id"] == 4242
+      and persisted[0]["attempts"] >= 1)
+ddel2 = fresh_daemon("d-status-delete")  # restart, healthy client
+sent.clear()
+check("persisted bubble cleanup retries after restart",
+      ddel2.process_status_cleanup(force=True) == 1
+      and any(m == "deleteMessage" and p["message_id"] == 4242
+              for m, p in sent)
+      and load_json(TMP / "d-status-delete" / "status_cleanup.json") == [])
+# "message not found" on delete is idempotent success, no retry entry.
+class DeleteGoneClient(MockClient):
+    def call(self, method, payload=None, timeout=35, multipart=None, retries=None):
+        sent.append((method, payload))
+        return {"ok": False, "description": "Bad Request: message not found"}
+dgone = fresh_daemon("d-status-gone", client=DeleteGoneClient())
+check("delete of already-gone bubble is success, nothing persisted",
+      dgone.enqueue_status_cleanup(111, 5151, "rid-gone") is True
+      and load_json(TMP / "d-status-gone" / "status_cleanup.json") == [])
+
+# Replacement bubble created while delivery finishes: orphan deleted.
+class ResendRaceClient(MockClient):
+    daemon_ref = None
+    def call(self, method, payload=None, timeout=35, multipart=None, retries=None):
+        sent.append((method, payload))
+        if method == "editMessageText":
+            return {"ok": False, "description": "message to edit not found"}
+        return {"ok": True, "result": {"message_id": 7}}
+    def send_message(self, chat_id, text, thread=None, reply_to=None,
+                     reply_markup=None, rich=False):
+        sent.append(("sendMessage", {"chat_id": chat_id, "text": text}))
+        self.daemon_ref.clear_thinking("rid-race")  # delivery lands mid-resend
+        return {"ok": True, "result": {"message_id": 99}}
+drace = fresh_daemon("d-status-race", client=ResendRaceClient())
+drace.client.daemon_ref = drace
+drace.queue.put_request({"id": "rid-race", "chat_id": 111, "text": "x"})
+drace._thinking["rid-race"] = {"chat_id": 111, "message_id": 42,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳", "text": "⏳", "custom": True}
+sent.clear()
+check("replacement bubble orphaned by delivery race is deleted",
+      drace.update_status("rid-race", "⏳ مرحله تازه") is False
+      and any(m == "deleteMessage" and p["message_id"] == 99
+              for m, p in sent)
+      and load_json(TMP / "d-status-race" / "status_cleanup.json") == [])
+
 # last-seen usage: recorded, persisted, payload has no stale age line
 du = fresh_daemon("d-usage-last")
 du.record_usage({"ts": 1700000000, "weekly_used_pct": 12.0})

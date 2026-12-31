@@ -112,6 +112,14 @@ export function ensureSchema(env) {
       // minimal result (ids only, never message text) so a retry
       // after a lost response returns the first result instead of
       // sending twice.
+      // Status bubbles whose delete Bale has not confirmed yet
+      // (sleep-cancel path): retried by cron until gone, so a
+      // transient delete failure never leaves a bubble hanging.
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS status_cleanup(
+           chat_id INTEGER, message_id INTEGER,
+           attempts INTEGER DEFAULT 0, next_try INTEGER DEFAULT 0,
+           ts INTEGER, PRIMARY KEY(chat_id, message_id))`).run();
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS idempotency(
            key TEXT PRIMARY KEY, method TEXT, state TEXT,
@@ -351,6 +359,51 @@ export async function bale(env, method, params) {
     await noteBaleError(env, bad.description);
     return bad;
   }
+}
+
+// Delete a status bubble; on failure persist it in status_cleanup
+// for cron retries (idempotent: "message not found" is success).
+export async function deleteStatusBubble(env, chatId, messageId, now) {
+  if (!Number.isInteger(chatId) || !Number.isInteger(messageId)) {
+    return false;
+  }
+  const out = await bale(env, "deleteMessage",
+    { chat_id: chatId, message_id: messageId }).catch(() => null);
+  const desc = String((out && out.description) || "").toLowerCase();
+  if ((out && out.ok) || desc.includes("message not found")
+      || desc.includes("message to delete not found")) {
+    await env.DB.prepare(
+      "DELETE FROM status_cleanup WHERE chat_id=? AND message_id=?"
+    ).bind(chatId, messageId).run().catch(() => {});
+    return true;
+  }
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO status_cleanup"
+    + "(chat_id,message_id,attempts,next_try,ts) VALUES(?,?,0,?,?)"
+  ).bind(chatId, messageId, now + 60, now).run().catch(() => {});
+  return false;
+}
+
+export async function processStatusCleanup(env, now) {
+  const rows = await env.DB.prepare(
+    "SELECT chat_id,message_id,attempts FROM status_cleanup "
+    + "WHERE next_try<=? LIMIT 20"
+  ).bind(now).all().catch(() => null);
+  let done = 0;
+  for (const r of (rows && rows.results) || []) {
+    if (await deleteStatusBubble(env, r.chat_id, r.message_id, now)) {
+      done++;
+    } else {
+      const attempts = (Number(r.attempts) || 0) + 1;
+      await env.DB.prepare(
+        "UPDATE status_cleanup SET attempts=?, next_try=? "
+        + "WHERE chat_id=? AND message_id=?"
+      ).bind(attempts,
+             now + Math.min(60 * (2 ** Math.min(attempts, 4)), 900),
+             r.chat_id, r.message_id).run().catch(() => {});
+    }
+  }
+  return done;
 }
 
 async function noteBaleError(env, code) {
@@ -730,9 +783,7 @@ async function handleLocalCommand(env, msg, cmd, now) {
       + "AND message_id<? AND status_message_id IS NOT NULL"
     ).bind(chatId, Number(msg.message_id) || 0).all().catch(() => null);
     for (const r of (bubbles && bubbles.results) || []) {
-      await bale(env, "deleteMessage",
-        { chat_id: chatId, message_id: r.status_message_id })
-        .catch(() => {});
+      await deleteStatusBubble(env, chatId, r.status_message_id, now);
     }
     const res = await env.DB.prepare(
       "UPDATE queue SET done=1, acked_at=?, payload=NULL WHERE done=0 AND chat_id=? "
@@ -832,12 +883,9 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
     ).bind(now, chatId, before).run();
     const n = (res.meta && res.meta.changes) || 0;
     for (const r of (bubbles && bubbles.results) || []) {
-      await bale(env, "deleteMessage",
-        { chat_id: chatId, message_id: r.status_message_id })
-        .catch(() => {});
+      await deleteStatusBubble(env, chatId, r.status_message_id, now);
     }
-    await bale(env, "deleteMessage",
-      { chat_id: chatId, message_id: before }).catch(() => {});
+    await deleteStatusBubble(env, chatId, before, now);
     await bale(env, "answerCallbackQuery", {
       callback_query_id: cq.id,
       text: n ? "🛑 لغو شد." : "صف خالیه." }).catch(() => {});
@@ -1859,6 +1907,7 @@ export default {
           await setMeta(env, "cron_wake", wake).catch(() => {});
         }
       }
+      await processStatusCleanup(env, now).catch(() => {});
       await cleanupOldQueue(env, now).catch(() => {});
       return;
     }
@@ -1897,6 +1946,7 @@ export default {
         await setMeta(env, "cron_wake", wake).catch(() => {});
       }
     }
-    await cleanupOldQueue(env, now).catch(() => {});
+    await processStatusCleanup(env, now).catch(() => {});
+      await cleanupOldQueue(env, now).catch(() => {});
   },
 };

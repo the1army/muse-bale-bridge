@@ -9,6 +9,7 @@ import worker, {
   wakeEmailContent, localCommandOf, isPrivateOwner,
   relayApiCall, relayUpload, relayDownload, validateRelayCall,
   minimalResult, RelayHub, ackRows, pendingRows, cleanupOldQueue,
+  deleteStatusBubble, processStatusCleanup,
   Sha256Stream, _resetAuthBucketForTests, MAX_FILE_BYTES,
   MAX_PUSH_ATTEMPTS,
 } from "../worker.js";
@@ -31,6 +32,7 @@ class FakeDB {
   constructor() {
     this.queue = []; this.meta = new Map(); this.local = new Set(); this.nextId = 1;
     this.idem = new Map(); this.nonces = new Map();
+    this.statusCleanup = new Map();
   }
   prepare(sql) { return new FakeStmt(this, sql); }
   exec(sql, a) {
@@ -194,6 +196,25 @@ class FakeDB {
       const ids = [...this.queue.map((r) => r.update_id), ...this.local];
       return done(0, [{ m: ids.length ? Math.max(...ids) : null }]);
     }
+    if (sql.startsWith("INSERT OR IGNORE INTO status_cleanup")) {
+      const k = a[0] + ":" + a[1];
+      if (this.statusCleanup.has(k)) return done(0);
+      this.statusCleanup.set(k, { chat_id: a[0], message_id: a[1],
+        attempts: 0, next_try: a[2], ts: a[3] });
+      return done(1);
+    }
+    if (sql.startsWith("SELECT chat_id,message_id,attempts FROM status_cleanup")) {
+      return done(0, [...this.statusCleanup.values()]
+        .filter((r) => r.next_try <= a[0]).slice(0, 20));
+    }
+    if (sql.startsWith("UPDATE status_cleanup SET attempts=?")) {
+      const r = this.statusCleanup.get(a[2] + ":" + a[3]);
+      if (!r) return done(0);
+      r.attempts = a[0]; r.next_try = a[1]; return done(1);
+    }
+    if (sql.startsWith("DELETE FROM status_cleanup")) {
+      return done(this.statusCleanup.delete(a[0] + ":" + a[1]) ? 1 : 0);
+    }
     throw new Error("unhandled SQL in fake: " + sql);
   }
 }
@@ -216,9 +237,14 @@ function makeEnv(overrides = {}) {
 
 let baleCalls = [];
 let baleFailSend = false;
+let baleFailDelete = false;
 let baleNextMessageId = 900;
 globalThis.fetch = async (url, init) => {
   baleCalls.push({ url: String(url), body: JSON.parse(init.body || "{}") });
+  if (baleFailDelete && String(url).endsWith("/deleteMessage")) {
+    return { ok: false, status: 500,
+             json: async () => ({ ok: false, description: "boom" }) };
+  }
   if (baleFailSend && String(url).endsWith("/sendMessage")) {
     return { ok: false, status: 500,
              json: async () => ({ ok: false, description: "boom" }) };
@@ -459,6 +485,18 @@ test("sleep message gets live status bubble; glass cancel clears it", async () =
   assert.equal(env.DB.queue[0].done, 1);
   assert.ok(baleCalls.some((c) => c.url.endsWith("/deleteMessage")
     && c.body.message_id === 9000));
+});
+
+test("failed status bubble delete persists and cron retry clears it", async () => {
+  const env = makeEnv(); baleCalls = []; baleFailDelete = true;
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(await deleteStatusBubble(env, OWNER, 9100, now), false);
+  assert.equal(env.DB.statusCleanup.size, 1);
+  baleFailDelete = false;
+  assert.equal(await processStatusCleanup(env, now + 61), 1);
+  assert.equal(env.DB.statusCleanup.size, 0);
+  assert.ok(baleCalls.some((c) => c.url.endsWith("/deleteMessage")
+    && c.body.message_id === 9100));
 });
 
 test("tokens in sleep shows last recorded usage with age", async () => {

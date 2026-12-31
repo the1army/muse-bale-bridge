@@ -35,3 +35,12 @@ CREATE TABLE IF NOT EXISTS idempotency(
   result TEXT,
   ts INTEGER
 );
+-- Status bubbles awaiting a confirmed delete (cron retries).
+CREATE TABLE IF NOT EXISTS status_cleanup(
+  chat_id INTEGER,
+  message_id INTEGER,
+  attempts INTEGER DEFAULT 0,
+  next_try INTEGER DEFAULT 0,
+  ts INTEGER,
+  PRIMARY KEY(chat_id, message_id)
+);

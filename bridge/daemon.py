@@ -251,7 +251,28 @@ class Daemon:
         # Thinking placeholders persist across restarts (thinking.json,
         # atomic 0600) so an orphan bubble is swept, never left hanging.
         self._thinking_path = self.base / "thinking.json"
-        self._thinking_lock = threading.Lock()
+        self._thinking_lock = threading.RLock()  # helpers re-enter
+        # Bubbles whose delete has not been confirmed yet. Persisted
+        # BEFORE the first delete attempt (status_cleanup.json,
+        # atomic 0600) so a network cut or restart can never lose
+        # the message_id and leave the bubble hanging forever; the
+        # status loop retries with backoff until Bale confirms the
+        # delete (or says the message is already gone).
+        self._status_cleanup_path = self.base / "status_cleanup.json"
+        _cleanup = load_json(self._status_cleanup_path, [])
+        self._status_cleanup: list[dict] = [
+            e for e in _cleanup
+            if isinstance(e, dict)
+            and isinstance(e.get("chat_id"), int)
+            and not isinstance(e.get("chat_id"), bool)
+            and isinstance(e.get("message_id"), int)
+            and not isinstance(e.get("message_id"), bool)
+        ] if isinstance(_cleanup, list) else []
+        # Requests whose bubble lifecycle has ended (delivered,
+        # cancelled, parked, failed). A late status edit/refresh
+        # racing the delete must never resurrect a fresh bubble for
+        # a finished request; tombstones prune after an hour.
+        self._status_finished: dict[str, float] = {}
         loaded = load_json(self._thinking_path, {})
         self._thinking: dict[str, dict] = loaded if isinstance(loaded, dict) else {}
         # Legacy bubbles (older daemon) may lack base_text/text/
@@ -367,6 +388,7 @@ class Daemon:
         name = p.name.lower()
         if (name in ("config.json", "daemon.log", "state.json",
                      "cancelled.json", "history.jsonl", "thinking.json",
+                     "status_cleanup.json",
                      "usage_last.json",
                      "secrets.local.json", "voice_prefs.json",
                      "sleep-drained.json")
@@ -406,6 +428,120 @@ class Daemon:
         info.setdefault("custom", False)
         return info
 
+    # -- status bubble cleanup (persistent, idempotent) -------------------
+    def _mark_status_finished(self, rid: str) -> None:
+        now = time.time()
+        with self._thinking_lock:
+            self._status_finished[rid] = now
+            stale = [r for r, ts in self._status_finished.items()
+                     if now - ts > 3600]
+            for r in stale:
+                self._status_finished.pop(r, None)
+
+    def _status_is_finished(self, rid: str) -> bool:
+        with self._thinking_lock:
+            return rid in self._status_finished
+
+    def _status_is_live(self, rid: str, message_id=None) -> bool:
+        """True only while this request still owns a live bubble:
+        not finished/cancelled and still the tracked bubble."""
+        if self._status_is_finished(rid) or self.queue.is_cancelled(rid):
+            return False
+        with self._thinking_lock:
+            info = self._thinking.get(rid) or {}
+        if not info.get("message_id"):
+            return False
+        return message_id is None or info.get("message_id") == message_id
+
+    def _save_status_cleanup(self) -> None:
+        try:
+            atomic_write(self._status_cleanup_path, self._status_cleanup)
+        except OSError:
+            pass
+
+    def _delete_status_once(self, chat_id, message_id) -> bool:
+        """One delete attempt (the client itself retries transient
+        network/429/5xx). True when Bale confirms the delete OR the
+        message is already gone — both end the bubble lifecycle."""
+        try:
+            r = self.client.call(
+                "deleteMessage",
+                {"chat_id": chat_id, "message_id": message_id},
+                timeout=10, retries=4)
+        except Exception as e:
+            self.log("status delete failed "
+                     f"chat={chat_id} msg={message_id}: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return False
+        if r.get("ok"):
+            return True
+        desc = str(r.get("description", "")).lower()
+        if "message not found" in desc or "message to delete not found" in desc \
+                or "chat not found" in desc:
+            return True  # already gone: idempotent success
+        self.log("status delete failed "
+                 f"chat={chat_id} msg={message_id}: "
+                 f"{scrub(str(r.get('description', r)), self.cfg.bot_token)[:160]}")
+        return False
+
+    def enqueue_status_cleanup(self, chat_id, message_id,
+                               rid: str | None = None) -> bool:
+        """Persist (chat_id, message_id) for deletion, then try now.
+        Returns True when the bubble is confirmed gone. On failure
+        the entry stays on disk and the status loop retries with
+        backoff — across restarts too — so no bubble is orphaned."""
+        if not isinstance(chat_id, int) or isinstance(chat_id, bool) \
+                or not isinstance(message_id, int) \
+                or isinstance(message_id, bool):
+            return False
+        with self._thinking_lock:
+            if not any(e["chat_id"] == chat_id
+                       and e["message_id"] == message_id
+                       for e in self._status_cleanup):
+                self._status_cleanup.append({
+                    "chat_id": chat_id, "message_id": message_id,
+                    "rid": rid, "attempts": 0, "next_try": 0,
+                    "queued_at": time.time()})
+                self._save_status_cleanup()
+        return self.process_status_cleanup(
+            only=(chat_id, message_id)) > 0
+
+    def process_status_cleanup(self, now: float | None = None,
+                               only: tuple | None = None,
+                               force: bool = False) -> int:
+        """Retry due bubble deletions; returns how many were
+        confirmed gone. Backoff caps at 5 minutes; entries never
+        expire silently while the bubble may still exist."""
+        now = time.time() if now is None else now
+        with self._thinking_lock:
+            due = [dict(e) for e in self._status_cleanup
+                   if (only is None
+                       or (e["chat_id"], e["message_id"]) == only)
+                   and (force or only is not None
+                        or now >= float(e.get("next_try") or 0))]
+        done = 0
+        for entry in due:
+            if self._delete_status_once(entry["chat_id"],
+                                        entry["message_id"]):
+                with self._thinking_lock:
+                    self._status_cleanup = [
+                        e for e in self._status_cleanup
+                        if (e["chat_id"], e["message_id"])
+                        != (entry["chat_id"], entry["message_id"])]
+                    self._save_status_cleanup()
+                done += 1
+            else:
+                attempts = int(entry.get("attempts") or 0) + 1
+                with self._thinking_lock:
+                    for e in self._status_cleanup:
+                        if (e["chat_id"], e["message_id"]) == \
+                                (entry["chat_id"], entry["message_id"]):
+                            e["attempts"] = attempts
+                            e["next_try"] = now + min(
+                                5 * (2 ** min(attempts, 6)), 300)
+                    self._save_status_cleanup()
+        return done
+
     def _edit_or_replace_status(self, rid: str, info: dict,
                                 text: str) -> int | None:
         """Edit bubble; on failure retry without markup, then
@@ -430,9 +566,16 @@ class Daemon:
             return mid
         self.log(f"status plain edit failed {rid}: "
                  f"{scrub(str(r2.get('description', r2)), self.cfg.bot_token)[:160]}")
-        self.client.call("deleteMessage",
-                         {"chat_id": chat_id, "message_id": mid},
-                         timeout=10, retries=0)
+        # The edit raced delivery/cancel: the bubble was deleted on
+        # purpose ("message not found"). Resending here is exactly
+        # how an orphan "still working" bubble used to hang in the
+        # chat after the answer. Only a still-live request gets a
+        # replacement bubble.
+        if not self._status_is_live(rid, mid):
+            return None
+        self.enqueue_status_cleanup(chat_id, mid, rid)
+        if not self._status_is_live(rid, mid):
+            return None
         sent = self.client.send_message(chat_id, text,
                                         reply_markup=STATUS_CANCEL)
         if not sent.get("ok"):
@@ -473,6 +616,10 @@ class Daemon:
             status_message_id = self._inflight_status_message_id
         if status_message_id is not None:
             self._inflight_status_consumed = True
+            if self._status_is_finished(rid) \
+                    or self.queue.is_cancelled(rid):
+                self.enqueue_status_cleanup(chat_id, status_message_id, rid)
+                return
             now = time.time()
             with self._thinking_lock:
                 self._thinking[rid] = {
@@ -494,14 +641,26 @@ class Daemon:
                                      reply_markup=STATUS_CANCEL)
         if r.get("ok"):
             now = time.time()
+            new_mid = (r.get("result") or {}).get("message_id")
+            orphan = None
             with self._thinking_lock:
-                self._thinking[rid] = {
-                    "chat_id": chat_id,
-                    "message_id": (r.get("result") or {}).get("message_id"),
-                    "created_at": now, "updated_at": now,
-                    "base_text": initial, "text": initial,
-                    "custom": bool(text)}
-                self._save_thinking()
+                if self._status_is_finished(rid) \
+                        or self.queue.is_cancelled(rid) \
+                        or rid in self._thinking:
+                    # Finished/cancelled (or a duplicate bubble won)
+                    # while the send was in flight: this bubble must
+                    # not hang — hand it to persistent cleanup.
+                    orphan = new_mid
+                else:
+                    self._thinking[rid] = {
+                        "chat_id": chat_id,
+                        "message_id": new_mid,
+                        "created_at": now, "updated_at": now,
+                        "base_text": initial, "text": initial,
+                        "custom": bool(text)}
+                    self._save_thinking()
+            if orphan is not None:
+                self.enqueue_status_cleanup(chat_id, orphan, rid)
 
     def update_status(self, rid: str, text: str) -> bool:
         """Worker progress: edit the live bubble to the current stage.
@@ -511,7 +670,8 @@ class Daemon:
         timestamp/typing, never a pointless edit. A failed edit falls
         back to delete + fresh bubble so progress stays visible."""
         text = " ".join(str(text or "").split())[:STATUS_TEXT_CAP].strip()
-        if not text or self.queue.is_cancelled(rid):
+        if not text or self.queue.is_cancelled(rid) \
+                or self._status_is_finished(rid):
             return False
         with self._thinking_lock:
             info = dict(self._thinking.get(rid) or {})
@@ -531,18 +691,27 @@ class Daemon:
                     self._thinking[rid]["updated_at"] = time.time()
                     self._save_thinking()
             return True
+        old_mid = info.get("message_id")
         new_mid = self._edit_or_replace_status(rid, info, text)
         if new_mid is None:
             return False
         info["message_id"] = new_mid
         now = time.time()
         with self._thinking_lock:
-            if rid not in self._thinking:
-                return False  # delivered/cancelled while editing
-            self._thinking[rid].update(
-                message_id=info["message_id"], base_text=text, text=text,
-                custom=True, updated_at=now)
-            self._save_thinking()
+            live = rid in self._thinking \
+                and rid not in self._status_finished
+            if live:
+                self._thinking[rid].update(
+                    message_id=info["message_id"], base_text=text, text=text,
+                    custom=True, updated_at=now)
+                self._save_thinking()
+        if not live:
+            # Delivered/cancelled while editing: a replacement
+            # bubble created in that window is an orphan — delete
+            # it persistently instead of losing its id.
+            if new_mid != old_mid:
+                self.enqueue_status_cleanup(info["chat_id"], new_mid, rid)
+            return False
         return True
 
     def process_status_updates(self) -> int:
@@ -556,6 +725,7 @@ class Daemon:
             try:
                 if isinstance(text, str) and text.strip() \
                         and not self.queue.is_cancelled(rid) \
+                        and not self._status_is_finished(rid) \
                         and (rid in self._thinking
                              or self.queue.request_path(rid).exists()):
                     if self.update_status(rid, text):
@@ -602,7 +772,8 @@ class Daemon:
             due = interval if info.get("custom") else min(interval, 30)
             if now - created < due or now - updated < due:
                 continue
-            if self.queue.is_cancelled(rid):
+            if self.queue.is_cancelled(rid) \
+                    or self._status_is_finished(rid):
                 continue
             base = (info.get("base_text") or info.get("text")
                     or self.cfg.thinking_text or "").strip()
@@ -616,17 +787,24 @@ class Daemon:
                          f"({elapsed} گذشته)")
             if shown == info.get("text") and now - updated < interval:
                 continue
+            old_mid = info.get("message_id")
             new_mid = self._edit_or_replace_status(rid, info, shown)
             if new_mid is not None:
                 with self._thinking_lock:
-                    if rid in self._thinking:
+                    live = rid in self._thinking \
+                        and rid not in self._status_finished
+                    if live:
                         self._thinking[rid].update(
                             message_id=new_mid, text=shown,
                             base_text=info["base_text"],
                             custom=bool(info.get("custom")),
                             created_at=created, updated_at=now)
                         self._save_thinking()
-                n += 1
+                if live:
+                    n += 1
+                elif new_mid != old_mid:
+                    self.enqueue_status_cleanup(
+                        info["chat_id"], new_mid, rid)
         return n
 
     def _status_loop(self) -> None:
@@ -636,6 +814,7 @@ class Daemon:
             try:
                 self.process_status_updates()
                 self.refresh_stale_status()
+                self.process_status_cleanup()
             except Exception as e:
                 self.log(f"status loop error: "
                          f"{scrub(str(e), self.cfg.bot_token)[:160]}")
@@ -647,19 +826,23 @@ class Daemon:
             pass
 
     def clear_thinking(self, rid: str) -> None:
+        # Mark finished FIRST: any status edit/refresh still in
+        # flight must not resurrect a bubble after this delete.
+        self._mark_status_finished(rid)
         self._drop_status_file(rid)
         with self._thinking_lock:
             info = self._thinking.pop(rid, None)
             if info is not None:
                 self._save_thinking()
         if info and info.get("message_id"):
-            self.client.call("deleteMessage",
-                             {"chat_id": info["chat_id"],
-                              "message_id": info["message_id"]},
-                             timeout=10, retries=0)
+            # Persistent + retried until confirmed gone; a failed
+            # delete no longer loses the bubble id.
+            self.enqueue_status_cleanup(
+                info["chat_id"], info["message_id"], rid)
 
     def fail_thinking(self, rid: str, text: str) -> None:
         """Turn the thinking bubble into a clear failure reason."""
+        self._mark_status_finished(rid)
         self._drop_status_file(rid)
         with self._thinking_lock:
             info = self._thinking.pop(rid, None)
@@ -674,10 +857,8 @@ class Daemon:
                      "message_id": info["message_id"], "text": text},
                     timeout=20, retries=0)
             if not r.get("ok"):
-                self.client.call("deleteMessage",
-                                 {"chat_id": info["chat_id"],
-                                  "message_id": info["message_id"]},
-                                 timeout=10, retries=0)
+                self.enqueue_status_cleanup(
+                    info["chat_id"], info["message_id"], rid)
                 self.send_text(info["chat_id"], text,
                                reply_markup=REPLY_BUTTONS)
 
@@ -685,6 +866,7 @@ class Daemon:
         """Startup/periodic sweep: bubbles whose request is gone,
         cancelled or parked are removed or turned into the reason;
         bubbles for live requests are kept."""
+        self.process_status_cleanup(force=True)
         n = 0
         with self._thinking_lock:
             rids = list(self._thinking)
@@ -842,11 +1024,8 @@ class Daemon:
                     or {}
                 chat_id = (msg.get("chat") or {}).get("id")
                 if isinstance(chat_id, int):
-                    self.client.call(
-                        "deleteMessage",
-                        {"chat_id": chat_id,
-                         "message_id": self._inflight_status_message_id},
-                        timeout=10, retries=0)
+                    self.enqueue_status_cleanup(
+                        chat_id, self._inflight_status_message_id)
             self._inflight_update_id = None
             self._inflight_status_message_id = None
             self._inflight_status_consumed = False
@@ -909,13 +1088,11 @@ class Daemon:
                                m.get("message_thread_id"),
                                reply_markup=REPLY_BUTTONS)
             else:
-                # Stale bubble with nothing pending: remove it.
+                # Stale bubble with nothing pending: remove it
+                # (persistent cleanup, retried until confirmed).
                 if m.get("message_id"):
-                    self.client.call(
-                        "deleteMessage",
-                        {"chat_id": chat_id,
-                         "message_id": m["message_id"]},
-                        timeout=10, retries=0)
+                    self.enqueue_status_cleanup(
+                        chat_id, m["message_id"])
             return
         if data.startswith("voice:"):
             preset = data.split(":", 1)[1]

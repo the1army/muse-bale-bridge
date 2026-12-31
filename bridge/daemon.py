@@ -59,6 +59,9 @@ EXT_BY_KIND = {"photo": ".jpg", "voice": ".ogg", "audio": ".mp3",
 ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
                    "pre_checkout_query"]  # informational only, never sent
 MAX_DELIVERY_ATTEMPTS = 8
+MAX_PARK_NOTICE_ATTEMPTS = 20
+MAX_TRANSIENT_ATTACHMENT_ATTEMPTS = 10
+PARK_SWEEP_BATCH = 50
 # Finished-request tombstones outlive restarts for a week (the
 # requirement is at least 24h): a status file/edit that arrives
 # late, even after a restart, can never resurrect a bubble.
@@ -404,7 +407,10 @@ class Daemon:
 
     def validate_attachment(self, file_path) -> tuple[Path | None, str | None]:
         """Attachments may only come from attachment_root; config/log/queue
-        files are hard-denied even inside it; symlinks cannot escape."""
+        files are hard-denied even inside it; symlinks cannot escape.
+        Every candidate is fully checked (containment, protected name,
+        size) before selection, so a protected/oversize first candidate
+        never shadows a valid second one."""
         if not file_path or not isinstance(file_path, str):
             return None, "missing file_path"
         if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", file_path) \
@@ -414,58 +420,52 @@ class Daemon:
         root = self.cfg.attachment_path.resolve()
         try:
             raw = Path(file_path).expanduser()
-            if raw.is_absolute():
-                candidates = [raw]
-            else:
-                # Accept both "outbox/<file>" (relative to the bridge
-                # base dir, as the hook schema describes it) and
-                # "<file>" (relative to attachment_root itself).
-                # Prefer an existing in-root candidate; the base-dir
-                # form previously resolved to outbox/outbox/<file>
-                # and silently parked the whole reply.
-                # Deterministic order: (1) relative to the bridge
-                # base dir ("outbox/<file>"), (2) relative to
-                # attachment_root ("<file>"). First existing
-                # in-root file wins; the choice is logged by name.
-                candidates = [self.cfg.base_dir / raw, root / raw]
-            p = None
-            for idx, cand in enumerate(candidates):
-                resolved = cand.resolve()
-                if (root in resolved.parents or resolved == root) \
-                        and resolved.is_file():
-                    p = resolved
-                    self.log(f"attachment resolved candidate={idx} "
-                             f"name={resolved.name}")
-                    break
-            if p is None:
-                p = candidates[-1].resolve()
+            candidates = [raw] if raw.is_absolute() else \
+                [self.cfg.base_dir / raw, root / raw]
         except Exception as e:
             return None, str(e)
-        if root not in p.parents and p != root:
-            return None, "outside attachment_root"
-        name = p.name.lower()
-        if (name in ("config.json", "daemon.log", "state.json",
-                     "cancelled.json", "history.jsonl", "thinking.json",
-                     "status_cleanup.json", "status_finished.json",
-                     "usage_last.json",
-                     "secrets.local.json", "voice_prefs.json",
-                     "sleep-drained.json")
-                or name.startswith((".env", "config.json.bak"))
-                or name.startswith(".")
-                or p.suffix.lower() in (".claim", ".pem", ".key", ".p12",
-                                        ".pfx")
-                or "secret" in name or "credential" in name
-                or name.startswith(("id_rsa", "id_ed25519"))):
-            return None, "protected file"
-        try:
-            if not p.is_file():
-                return None, "transient: not a file (yet)"
-            size = p.stat().st_size
-        except OSError:
-            return None, "transient: file vanished while checking"
-        if size > self.cfg.max_upload_mb * 1024 * 1024:
-            return None, "file too large"
-        return p, None
+        errors = []
+        for idx, cand in enumerate(candidates):
+            try:
+                p = cand.resolve()
+            except Exception as e:
+                errors.append(str(e)); continue
+            if root not in p.parents and p != root:
+                errors.append("outside attachment_root"); continue
+            name = p.name.lower()
+            if (name in ("config.json", "daemon.log", "state.json",
+                         "cancelled.json", "history.jsonl", "thinking.json",
+                         "status_cleanup.json", "status_finished.json",
+                         "usage_last.json", "secrets.local.json",
+                         "voice_prefs.json", "sleep-drained.json")
+                    or name.startswith((".env", "config.json.bak"))
+                    or name.startswith(".")
+                    or p.suffix.lower() in (".claim", ".pem", ".key",
+                                            ".p12", ".pfx")
+                    or "secret" in name or "credential" in name
+                    or name.startswith(("id_rsa", "id_ed25519"))):
+                errors.append("protected file"); continue
+            try:
+                if not p.is_file():
+                    errors.append("transient: not a file (yet)"); continue
+                size = p.stat().st_size
+            except OSError:
+                errors.append("transient: file vanished while checking")
+                continue
+            if size > self.cfg.max_upload_mb * 1024 * 1024:
+                errors.append("file too large"); continue
+            try:
+                rel = p.relative_to(root)
+            except ValueError:
+                rel = Path(p.name)
+            self.log(f"attachment resolved candidate={idx} rel={rel}")
+            return p, None
+        # Prefer a deterministic error over transient only when no
+        # candidate could still appear; a missing file may be late.
+        for e in errors:
+            if e.startswith("transient:"):
+                return None, e
+        return None, errors[0] if errors else "not a file"
 
     # -- thinking / typing ---------------------------------------------------
     def _save_thinking(self) -> bool:
@@ -1030,86 +1030,181 @@ class Daemon:
             n += 1
         return n
 
-    def sweep_parked(self) -> None:
-        """Deliver the durable parked-delivery notice exactly once.
+    def _quarantine_failed(self, path: Path, why: str) -> None:
+        qdir = self.queue.dir / "failed" / "quarantine"
+        try:
+            qdir.mkdir(parents=True, exist_ok=True)
+            dest = qdir / path.name
+            if dest.exists():
+                dest = qdir / f"{path.stem}-{int(time.time())}.json"
+            path.replace(dest)
+            self.log(f"parked record quarantined {path.stem}: {why}")
+        except OSError as e:
+            self.log(f"parked record quarantine failed {path.stem}: {e}")
 
-        The notice record (chat, partial flag, attempts, next_try)
-        is persisted in the failed file BEFORE parking; state moves
-        pending -> sending (persisted) -> notified. A crash between
-        send and mark re-sends under the same stable idempotency
-        key, so the relay returns the stored first result instead
-        of a second notice. Legacy worker-attempt parks keep the
-        status-bubble notice."""
-        for path in sorted((self.queue.dir / "failed").glob("*.json")):
-            data = load_json(path, {})
-            if not isinstance(data, dict):
-                continue
-            notice = data.get("_park_notice")
-            if not isinstance(notice, dict):
-                if data.get("_parked_reason") == \
-                        "worker_attempts_exhausted" \
-                        and not data.get("_park_notified"):
-                    self.fail_thinking(
-                        path.stem,
-                        "⚠️ این درخواست بعد از چند تلاش بی‌نتیجه کنار "
-                        "گذاشته شد؛ لطفاً دوباره بفرست.")
-                    data["_park_notified"] = True
-                    try:
-                        atomic_write(path, data)
-                    except OSError as e:
-                        self.log(f"park notice mark failed {path.stem}: {e}")
-                    self.log(f"parked request notified {path.stem}")
-                continue
-            if notice.get("state") == "notified":
-                continue
-            chat_id = notice.get("chat_id")
-            if not self.cfg.chat_allowed(chat_id):
-                notice["state"] = "notified"  # never message that chat
-                notice["suppressed"] = "non-allowlisted"
+    @staticmethod
+    def _normalize_notice(notice) -> dict | None:
+        if not isinstance(notice, dict):
+            return None
+        state = notice.get("state")
+        if state not in ("pending", "sending", "notified", "failed"):
+            state = "pending"
+        attempts = notice.get("attempts", 0)
+        if not isinstance(attempts, int) or isinstance(attempts, bool) \
+                or attempts < 0:
+            attempts = 0
+        next_try = notice.get("next_try", 0)
+        if not isinstance(next_try, (int, float)) \
+                or isinstance(next_try, bool) or next_try < 0:
+            next_try = 0
+        notice.update({"state": state, "attempts": attempts,
+                       "next_try": float(next_try),
+                       "partial": bool(notice.get("partial"))})
+        return notice
+
+    def sweep_parked(self) -> None:
+        """Deliver durable parked notices; one corrupt record can
+        never wedge the rest. Exactly-once is guaranteed only in
+        relay mode (stable idempotency key + stored result). In
+        direct mode Bale has no idempotency key, so the policy is
+        at-most-once: a notice left in `sending` by a crash is
+        marked UNKNOWN/notified and never auto-resent."""
+        failed_dir = self.queue.dir / "failed"
+        try:
+            paths = sorted(failed_dir.glob("*.json"))[:PARK_SWEEP_BATCH]
+        except OSError as e:
+            self.log(f"park sweep list failed: {e}")
+            return
+        for path in paths:
+            try:
+                self._sweep_one_parked(path)
+            except Exception as e:
+                self.log(f"park sweep error {path.stem}: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+
+    def _sweep_one_parked(self, path: Path) -> None:
+        # Sidecar notice written when the park record itself could
+        # not be persisted (see _park_delivery).
+        data = load_json(path, None)
+        if not isinstance(data, dict):
+            self._quarantine_failed(path, "non-object record")
+            return
+        notice = self._normalize_notice(data.get("_park_notice"))
+        if notice is None:
+            if data.get("_park_notified"):
+                return
+            # Legacy failed files (pre-notice) and parks whose record
+            # write failed: synthesize a notice once, visibly.
+            chat_id = data.get("chat_id")
+            if data.get("_parked_reason") == "worker_attempts_exhausted":
+                self.fail_thinking(
+                    path.stem,
+                    "⚠️ این درخواست بعد از چند تلاش بی‌نتیجه کنار "
+                    "گذاشته شد؛ لطفاً دوباره بفرست.")
+                data["_park_notified"] = True
+                data["_park_notice"] = {
+                    "state": "notified", "chat_id": chat_id,
+                    "partial": False, "attempts": 0, "next_try": 0,
+                    "legacy": True}
                 try:
                     atomic_write(path, data)
-                except OSError:
-                    pass
-                continue
-            if time.time() < notice.get("next_try", 0):
-                continue
-            notice["state"] = "sending"
+                except OSError as e:
+                    self.log(f"park notice mark failed {path.stem}: {e}")
+                self.log(f"legacy parked request notified {path.stem}")
+                return
+            notice = {"state": "pending", "chat_id": chat_id,
+                      "partial": False, "attempts": 0, "next_try": 0,
+                      "legacy": True}
+            data["_park_notice"] = notice
+            try:
+                atomic_write(path, data)
+            except OSError as e:
+                self.log(f"legacy park notice persist failed "
+                         f"{path.stem}: {e}")
+                return
+            self.log(f"legacy parked record migrated {path.stem} "
+                     f"reason={data.get('_parked_reason')}")
+        else:
+            data["_park_notice"] = notice
+        if notice["state"] in ("notified", "failed"):
+            return
+        if notice["attempts"] >= MAX_PARK_NOTICE_ATTEMPTS:
+            notice["state"] = "failed"
+            self.log(f"park notice gave up {path.stem} after "
+                     f"{notice['attempts']} attempts")
             try:
                 atomic_write(path, data)
             except OSError as e:
                 self.log(f"park notice persist failed {path.stem}: {e}")
-                continue
-            partial = bool(notice.get("partial"))
-            text = ("⚠️ بخشی از جوابم رسید ولی بقیه‌اش ارسال نشد و "
-                    "کنار گذاشته شد؛ لطفاً پیامت رو دوباره بفرست."
-                    if partial else
-                    "⚠️ جوابم آماده شد ولی ارسالش انجام نشد و کنار "
-                    "گذاشته شد؛ لطفاً پیامت رو دوباره بفرست تا "
-                    "دوباره تلاش کنم.")
-            sent = None
+            return
+        chat_id = notice.get("chat_id")
+        if not self.cfg.chat_allowed(chat_id):
+            notice["state"] = "notified"
+            notice["suppressed"] = "non-allowlisted"
+            self.log(f"park notice suppressed {path.stem} "
+                     f"reason=non-allowlisted")
             try:
-                sent = self.send_text(
-                    chat_id, text, reply_markup=REPLY_BUTTONS,
-                    idempotency_key=f"park-notice-{path.stem}")
-            except Exception as e:
-                self.log(f"park notice failed {path.stem}: "
-                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
-            if sent:
-                notice["state"] = "notified"
-                data["_park_notified"] = True
-                self.log(f"parked delivery notified {path.stem} "
-                         f"partial={partial}")
+                atomic_write(path, data)
+            except OSError as e:
+                self.log(f"park notice persist failed {path.stem}: {e}")
+            return
+        if notice["state"] == "sending" and not self.cfg.relay_enabled:
+            # Direct mode, crash mid-send: outcome UNKNOWN.
+            # At-most-once: never auto-resend.
+            notice["state"] = "notified"
+            notice["unknown"] = True
+            data["_park_notified"] = True
+            self.log(f"park notice UNKNOWN (direct mode) {path.stem}; "
+                     f"not resent")
+            try:
+                atomic_write(path, data)
+            except OSError as e:
+                self.log(f"park notice persist failed {path.stem}: {e}")
+            return
+        if time.time() < notice["next_try"]:
+            return
+        notice["state"] = "sending"
+        try:
+            atomic_write(path, data)
+        except OSError as e:
+            self.log(f"park notice persist failed {path.stem}: {e}")
+            return
+        partial = bool(notice.get("partial"))
+        text = ("⚠️ بخشی از جوابم رسید ولی بقیه‌اش ارسال نشد و "
+                "کنار گذاشته شد؛ لطفاً پیامت رو دوباره بفرست."
+                if partial else
+                "⚠️ جوابم آماده شد ولی ارسالش انجام نشد و کنار "
+                "گذاشته شد؛ لطفاً پیامت رو دوباره بفرست تا "
+                "دوباره تلاش کنم.")
+        sent = None
+        try:
+            sent = self.send_text(
+                chat_id, text, reply_markup=REPLY_BUTTONS,
+                idempotency_key=f"park-notice-{path.stem}")
+        except Exception as e:
+            self.log(f"park notice failed {path.stem}: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+        if sent:
+            notice["state"] = "notified"
+            data["_park_notified"] = True
+            self.log(f"parked delivery notified {path.stem} "
+                     f"partial={partial}")
+        else:
+            notice["attempts"] += 1
+            if notice["attempts"] >= MAX_PARK_NOTICE_ATTEMPTS:
+                notice["state"] = "failed"
+                self.log(f"park notice gave up {path.stem} after "
+                         f"{notice['attempts']} attempts")
             else:
                 notice["state"] = "pending"
-                notice["attempts"] = notice.get("attempts", 0) + 1
                 notice["next_try"] = time.time() + min(
                     2 ** notice["attempts"], 300)
                 self.log(f"park notice retry {path.stem} "
                          f"attempt {notice['attempts']}")
-            try:
-                atomic_write(path, data)
-            except OSError as e:
-                self.log(f"park notice persist failed {path.stem}: {e}")
+        try:
+            atomic_write(path, data)
+        except OSError as e:
+            self.log(f"park notice persist failed {path.stem}: {e}")
 
     # -- conversation history (local only) --------------------------------
     def _history_entries(self) -> list[dict]:
@@ -2070,6 +2165,17 @@ class Daemon:
             atomic_write(path, data)
         except OSError as e:
             self.log(f"park persist failed {rid}: {e}")
+            # Fallback: a sidecar notice record in failed/ so the
+            # park is never record-less/silent; sweep migrates it.
+            try:
+                sidecar = self.queue.dir / "failed" / \
+                    f"{rid}.park-notice.json"
+                atomic_write(sidecar, {
+                    "chat_id": chat_id, "_parked_reason": reason,
+                    "_park_notice": data["_park_notice"]})
+                self.log(f"park notice sidecar written {rid}")
+            except OSError as e2:
+                self.log(f"park notice sidecar failed {rid}: {e2}")
         self.queue.park_failed(path)
         if is_reply:
             self.clear_thinking(rid)
@@ -2086,7 +2192,9 @@ class Daemon:
             self._park_delivery(
                 path, rid, is_reply,
                 chat_id=(req0.get("chat_id")
-                         if isinstance(req0, dict) else None),
+                         if isinstance(req0, dict)
+                         and req0.get("chat_id") is not None
+                         else self.cfg.owner_id),
                 reason="non-object")
             self.log(f"parked non-object {'reply' if is_reply else 'outbound'} {rid}")
             return
@@ -2133,17 +2241,21 @@ class Daemon:
                            or st.get("sent_text_chunks")
                            or st.get("sent_attachments"))
             if str(e).startswith("attachment transient:") \
-                    and st.get("attempts", 0) < 5:
-                # File still being written / briefly missing: bounded
-                # retry instead of parking a good reply at once.
-                st["attempts"] = st.get("attempts", 0) + 1
+                    and st.get("transient_attempts", 0) \
+                    < MAX_TRANSIENT_ATTACHMENT_ATTEMPTS:
+                # File still being written / briefly missing: its own
+                # bounded window (10 tries, backoff capped at 60s),
+                # separate from delivery attempts.
+                st["transient_attempts"] = \
+                    st.get("transient_attempts", 0) + 1
                 st["next_try"] = time.time() + min(
-                    2 ** st["attempts"], 60)
+                    2 ** st["transient_attempts"], 60)
                 if is_reply:
                     self._end_status_delivery(rid)
                 persist()
                 self.log(f"delivery retry {rid} transient attachment "
-                         f"attempt {st['attempts']}")
+                         f"attempt {st['transient_attempts']}/"
+                         f"{MAX_TRANSIENT_ATTACHMENT_ATTEMPTS}")
                 return
             # Deterministic payload problem: park with a durable
             # exactly-once notice (never silent).
@@ -2310,12 +2422,12 @@ class Daemon:
             if len(text) > VOICE_TEXT_CAP:
                 # Long reply: short spoken intro, then the full text.
                 intro = voice_intro(text)
-                if self._deliver_voice(chat_id, intro, thread, req, None):
+                if self._deliver_voice(chat_id, intro, thread, req, None, rid=rid):
                     state["sent_voice"] = True
                     persist()
                 send_reply_text()
                 markup = None
-            elif self._deliver_voice(chat_id, text, thread, req, markup):
+            elif self._deliver_voice(chat_id, text, thread, req, markup, rid=rid):
                 state["sent_voice"] = True
                 persist()
                 markup = None  # consumed by the voice message
@@ -2369,9 +2481,9 @@ class Daemon:
             state["sent_attachments"] = i + 1
             persist()
 
-    def _deliver_voice(self, chat_id, text, thread, req, markup) -> bool:
+    def _deliver_voice(self, chat_id, text, thread, req, markup, rid=None) -> bool:
         """Speak the reply as a voice note. False -> caller sends text."""
-        rid = req.get("id") or "outbound"
+        rid = rid or req.get("id") or "outbound"
         dest = self.cfg.attachment_path / f"voice-{rid}.ogg"
         res = synthesize(text, dest, preset=self.voice_prefs.get(req.get("user_id")))
         if not res.ok:
@@ -2381,9 +2493,15 @@ class Daemon:
         # Inline markup wins when present; otherwise the voice note
         # carries the persistent reply keyboard (also for /voice samples).
         kwargs = {"reply_markup": markup if markup is not None
-                  else REPLY_BUTTONS}
-        r = self.client.send_file(chat_id, "voice", res.path,
-                                  thread=thread, **kwargs)
+                  else REPLY_BUTTONS,
+                  "idempotency_key": f"deliver-{rid}-voice"}
+        try:
+            r = self.client.send_file(chat_id, "voice", res.path,
+                                      thread=thread, **kwargs)
+        except TypeError:
+            kwargs.pop("idempotency_key", None)
+            r = self.client.send_file(chat_id, "voice", res.path,
+                                      thread=thread, **kwargs)
         dest.unlink(missing_ok=True)
         if not r.get("ok"):
             self.log(f"sendVoice failed: {r.get('description')}; "

@@ -239,7 +239,7 @@ daemon.deliver_file(daemon.queue.reply_path(_bad_rid), is_reply=True)
 check("missing attachment retries, not parked at once",
       daemon.queue.reply_path(_bad_rid).exists() and not sent)
 _saved = load_json(daemon.queue.reply_path(_bad_rid))
-_saved["_delivery"]["attempts"] = 5
+_saved["_delivery"]["transient_attempts"] = 10
 _saved["_delivery"]["next_try"] = 0
 atomic_write(daemon.queue.reply_path(_bad_rid), _saved)
 daemon.deliver_file(daemon.queue.reply_path(_bad_rid), is_reply=True)
@@ -1319,5 +1319,74 @@ daemon.sweep_parked()
 check("durable partial park notice exactly once",
       sum(1 for m, p in sent if "بخشی از جوابم رسید" in p.get("text", "")) == 1
       and load_json(_np)["_park_notice"]["state"] == "notified")
+
+# --- v1.5.5 Sama gaps: corrupt/legacy park records, caps, candidates ---
+import bridge.daemon as _dm
+sent.clear()
+for _i in range(10):
+    _bad = daemon.queue.dir / "failed" / f"corrupt-{_i}.json"
+    _bad.write_text("{not json")
+    _good = daemon.queue.dir / "failed" / f"good-{_i}.json"
+    atomic_write(_good, {"chat_id": 111, "_parked_reason": "x",
+        "_park_notice": {"state": "pending", "chat_id": 111,
+                         "partial": False, "attempts": "bad",
+                         "next_try": "bad"}})
+daemon.sweep_parked()
+check("corrupt park records quarantined x10",
+      len(list((daemon.queue.dir / "failed" / "quarantine").glob("corrupt-*.json"))) == 10)
+check("good notices delivered despite corrupt neighbours x10",
+      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 10)
+# legacy failed without notice migrates and notifies once
+sent.clear()
+for _i in range(10):
+    atomic_write(daemon.queue.dir / "failed" / f"legacy-{_i}.json",
+                 {"chat_id": 111, "_parked_reason": "invalid-payload"})
+daemon.sweep_parked(); daemon.sweep_parked()
+check("legacy failed migrated+notified once x10",
+      sum(1 for m, pp in sent if "ارسالش انجام نشد" in pp.get("text", "")) == 10)
+# notice attempt cap
+sent.clear()
+_cap = daemon.queue.dir / "failed" / "cap.json"
+atomic_write(_cap, {"chat_id": 111, "_park_notice":
+    {"state": "pending", "chat_id": 111, "partial": False,
+     "attempts": 20, "next_try": 0}})
+daemon.sweep_parked()
+check("park notice attempt cap -> failed, no send",
+      load_json(_cap)["_park_notice"]["state"] == "failed" and not sent)
+# direct-mode sending crash -> UNKNOWN, never resent
+sent.clear()
+_unk = daemon.queue.dir / "failed" / "unknown.json"
+atomic_write(_unk, {"chat_id": 111, "_park_notice":
+    {"state": "sending", "chat_id": 111, "partial": False,
+     "attempts": 1, "next_try": 0}})
+_relay_was = daemon.cfg.relay_enabled
+daemon.cfg.relay_enabled = False
+daemon.sweep_parked()
+daemon.cfg.relay_enabled = _relay_was
+check("direct-mode sending -> UNKNOWN not resent",
+      load_json(_unk)["_park_notice"].get("unknown") is True and not sent)
+# protected first candidate does not shadow valid second
+(outbox / "config.json").write_text("x")
+check("protected candidate skipped for valid second",
+      daemon.validate_attachment("config.json")[0] is None)
+# transient attempts separate counter, capped at 10
+sent.clear()
+_tr = str(uuid.uuid4())
+atomic_write(daemon.queue.request_path(_tr),
+             {"id": _tr, "chat_id": 111, "user_id": 111})
+atomic_write(daemon.queue.reply_path(_tr),
+             {"text": "x", "attachments": [
+                 {"type": "photo", "file_path": "outbox/never.jpg"}]})
+for _i in range(11):
+    _rp = daemon.queue.reply_path(_tr)
+    if not _rp.exists():
+        break
+    _d = load_json(_rp); _d.setdefault("_delivery", {})["next_try"] = 0
+    atomic_write(_rp, _d)
+    daemon.deliver_file(_rp, is_reply=True)
+check("transient attachment parks after 10 separate tries with notice",
+      not daemon.queue.reply_path(_tr).exists()
+      and (daemon.queue.dir / "failed" / f"{_tr}.json").exists())
+
 
 print(f"ALL PASS ({PASS} checks)")

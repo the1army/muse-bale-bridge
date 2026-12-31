@@ -123,7 +123,7 @@ check("shim corrupt state fails closed", shim.main(
 state_file.write_text(good_state)
 shim.BaleClient = FakeClient
 
-# --- hook: one JSON object, Bale instruction, no reaction, cheap silent ---
+# --- hook: one JSON object, structured protocol, cheap silent ---
 from bridge import hook as hook_mod  # noqa: E402
 from bridge.queue import FileQueue  # noqa: E402
 
@@ -139,10 +139,15 @@ with redirect_stdout(buf):
 payload = json.loads(buf.getvalue())
 check("hook wakes with request id", rc == 0 and payload["wake"] is True
       and payload["request_ids"] == ["req-1"])
-check("hook instruction is Bale, no reaction field",
-      "Bale bridge" in payload["instruction"]
-      and "NO message reactions" in payload["instruction"]
-      and "Always include" not in payload["instruction"])
+_proto = payload.get("bridge_protocol") or {}
+check("hook protocol is structured data, no directive text",
+      "instruction" not in payload
+      and _proto.get("protocol") == "bale-bridge/1"
+      and _proto.get("ids") == ["req-1"]
+      and _proto.get("reply_path_template") == "queue/replies/{id}.json"
+      and (_proto.get("constraints") or {}).get("reactions_supported") is False
+      and "MUST" not in json.dumps(payload)
+      and "Never" not in json.dumps(payload))
 buf = io.StringIO()
 with redirect_stdout(buf):
     rc = hook_mod.main([])

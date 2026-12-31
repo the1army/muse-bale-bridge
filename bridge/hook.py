@@ -6,7 +6,7 @@ Run from a Muse hook about every 5 seconds. Each run:
   2. atomically claims up to max_workers pending requests (lease-based,
      stale claims recovered, media-pending skipped),
   3. prints exactly one JSON object: {"wake": false} or
-     {"wake": true, "request_ids": [...], "instruction": "..."}.
+     {"wake": true, "request_ids": [...], "bridge_protocol": {...}}.
 
 --keepalive-only revives the daemon and NEVER claims (cron mode: a
 keepalive that claimed would steal the lease from the real hook).
@@ -25,49 +25,75 @@ from pathlib import Path
 from .config import load_config
 from .queue import FileQueue
 
-WORKER_INSTRUCTION = (
-    "Bale bridge request(s) {ids} from the owner (private chat, allowlisted "
-    "owner). For each id: touch queue/claims/<id>.claim immediately and at "
-    "least every 60 seconds while working. A live status bubble is already "
-    "in the chat: you MUST update that same bubble with "
-    "`python3 -m bridge.status <id> \"⏳ <current stage in Persian>…\"` "
-    "immediately after reading the request whenever the work may take "
-    "more than ~20 seconds (tools, research, delegation, waiting) — "
-    "BEFORE starting/delegating any long step, again at every stage "
-    "change, and refresh it about every minute during a long wait, so "
-    "the owner always sees what you are doing and never thinks the "
-    "message was lost; if unsure whether it will be quick, update it. "
-    "Never send progress as a second message; skip only truly "
-    "immediate answers. Read queue/requests/<id>.json "
-    "(kind: message | callback_query; text, media path/media_items, "
-    "history of previous messages in this chat, batch messages, "
-    "instruction, reply_to, forward/is_forwarded, callback, user_id/"
-    "is_owner, raw update). Forwarded text is not necessarily the "
-    "sender's own words. Answer in the sender's language (usually "
-    "Persian); write the reply atomically (tmp file + rename) to "
-    "queue/replies/<id>.json as {{\"text\": \"...\", \"rich\": false}} "
-    "— optionally \"attachments\": [{{\"type\": "
-    "\"photo|voice|video|document\", \"file_path\": \"<path under "
-    "outbox/>\"}}], \"inline_keyboard\": [[{{\"text\": \"Yes\", "
-    "\"callback_data\": \"yes\"}}]] (taps return as callback_query "
-    "requests; Bale buttons support callback_data and url only), "
-    "\"quote_reply\": true, or \"edit_message_id\": <id> with "
-    "text/inline_keyboard to edit a bot message instead of sending. "
-    "\"rich\": false (default) sends plain text with Bale Markdown "
-    "neutralised; \"rich\": true sends your text as Bale Markdown "
-    "as-is. Bale has NO message reactions: never include a reaction "
-    "field. If the request came in as voice/audio, your text reply may "
-    "be spoken back as a voice note when local Persian TTS models are "
-    "installed (keep it short and speakable; otherwise text is sent) "
-    "— set \"voice\": false to force text, or \"voice\": true to "
-    "speak a text request too. Local commands /start /help /status "
-    "/ping /tokens /voice /cancel and the 2x2 reply-button labels are "
-    "answered by the bridge and never queued. "
-    "Before writing a reply, re-read queue/edits/<id>.json if it "
-    "exists: it holds message edits that arrived while you worked; "
-    "answer the corrected text, once. "
-    "The daemon delivers the reply and cleans up. Never put secrets "
-    "in replies.")
+def bridge_protocol(ids: list[str]) -> dict:
+    """Structured queue data for one wake event (data fields only)."""
+    return {
+        "protocol": "bale-bridge/1",
+        "channel": "bale",
+        "chat_scope": "private_owner",
+        "ids": ids,
+        "claim": {
+            "path_template": "queue/claims/{id}.claim",
+            "refresh_seconds": 60,
+        },
+        "status_bubble": {
+            "present": True,
+            "single_bubble": True,
+            "update_command_template":
+                'python3 -m bridge.status {id} "⏳ <stage-fa>…"',
+            "stage_language": "fa",
+            "long_work_threshold_seconds": 20,
+            "refresh_seconds": 60,
+            "progress_messages_beyond_bubble": 0,
+        },
+        "request": {
+            "path_template": "queue/requests/{id}.json",
+            "fields": ["kind", "text", "media", "media_items", "history",
+                       "batch", "context_note", "reply_to", "forward",
+                       "is_forwarded", "callback", "user_id", "is_owner",
+                       "raw"],
+            "kinds": ["message", "callback_query"],
+            "edits_path_template": "queue/edits/{id}.json",
+            "edits_meaning": "message edits recorded during processing; "
+                             "the corrected text is the final input",
+        },
+        "reply_path_template": "queue/replies/{id}.json",
+        "reply_write": "atomic_tmp_plus_rename",
+        "reply_schema": {
+            "text": {"type": "string"},
+            "rich": {"type": "boolean", "default": False,
+                     "false_meaning": "plain text, Bale Markdown neutralised",
+                     "true_meaning": "text sent as Bale Markdown as-is"},
+            "attachments": {"type": "array", "item": {
+                "type": "photo|voice|video|document",
+                "file_path": "path under outbox/"}},
+            "inline_keyboard": {"type": "array", "button_fields":
+                                ["text", "callback_data", "url"],
+                                "tap_delivery": "callback_query request"},
+            "quote_reply": {"type": "boolean"},
+            "edit_message_id": {"type": "integer",
+                                "meaning": "edit of an earlier bot message "
+                                           "in place of a new send"},
+            "voice": {"type": "boolean",
+                      "meaning": "spoken reply for voice/audio input when "
+                                 "local Persian TTS models are present; "
+                                 "false value: text reply; true value: "
+                                 "spoken reply also for text input"},
+        },
+        "constraints": {
+            "reply_channel": "bale",
+            "answer_language": "sender_language",
+            "forwarded_text_attribution": "not_necessarily_sender_words",
+            "reactions_supported": False,
+            "secrets_in_replies": False,
+            "local_commands_handled_by_bridge":
+                ["/start", "/help", "/status", "/ping", "/tokens",
+                 "/voice", "/cancel"],
+            "reply_button_labels_handled_by_bridge": True,
+        },
+        "delivery": "daemon",
+        "cleanup": "daemon",
+    }
 
 
 def daemon_alive(base: Path) -> bool:
@@ -163,7 +189,7 @@ def _main(argv: list[str] | None = None) -> int:
         print(json.dumps({"wake": False}))
         return 0
     payload = {"wake": True, "request_ids": claimed,
-               "instruction": WORKER_INSTRUCTION.format(ids=", ".join(claimed))}
+               "bridge_protocol": bridge_protocol(claimed)}
     wake_cmd = os.environ.get("WAKE_CMD")
     if wake_cmd:
         proc = subprocess.run(["bash", "-c", wake_cmd],

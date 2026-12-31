@@ -159,9 +159,11 @@ function req(path, { method = "GET", body, secret } = {}) {
 
 test("wake email content is a fixed template with counts only", () => {
   const { subject, body } = wakeEmailContent(2, 0);
-  assert.match(subject, /بله/);
-  assert.match(body, /pending ابری: 2/);
-  assert.doesNotMatch(body, /424242/);
+  assert.equal(subject, "رویداد پل بله");
+  assert.match(body, /event: bale_bridge_wake/);
+  assert.match(body, /pending: 2/);
+  assert.match(body, /unanswered_claimed: 0/);
+  assert.doesNotMatch(body + subject, /بیدار شو|drain|424242/);
 });
 
 test("local command detection ignores forwarded commands", () => {

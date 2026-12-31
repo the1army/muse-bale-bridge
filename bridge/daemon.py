@@ -38,7 +38,7 @@ from pathlib import Path
 
 from .config import Config, load_config
 from .bale import BaleClient, escape_bale_markdown, scrub
-from .interactions import (context_instruction,
+from .interactions import (context_note,
                            extract_forward_context, extract_reply_context,
                            normalize_inline_keyboard, user_brief)
 from .queue import FileQueue, atomic_write, load_json, now_iso
@@ -939,7 +939,7 @@ class Daemon:
             "callback_query", sender.get("id"), chat_id,
             m.get("message_thread_id"), data, cq, m.get("message_id"),
             extra={"callback": callback, "username": sender.get("username"),
-                   "instruction": f"Inline button pressed: "
+                   "context_note": f"Inline button pressed: "
                                   f"callback_data={data!r} on message "
                                   f"{m.get('message_id')}."})
 
@@ -1443,7 +1443,7 @@ class Daemon:
                "message_id": message_id, "message_thread_id": thread,
                "text": text or "",
                "history": self.history_for(chat_id, user_id),
-               "instruction": "",
+               "context_note": "",
                "media": None, "input_kinds": [kind], "raw": raw,
                "created_at": now_iso(), **(extra or {})}
         self.queue.put_request(req)
@@ -1485,7 +1485,7 @@ class Daemon:
                "message_thread_id": msg.get("message_thread_id"),
                "text": batch_text,
                "history": history,
-               "instruction": context_instruction(forward_ctx, reply_ctx),
+               "context_note": context_note(forward_ctx, reply_ctx),
                "media": media,
                "reply_to": reply_ctx, "forward": forward_ctx,
                "is_forwarded": forward_ctx is not None,

@@ -161,20 +161,16 @@ async function heartbeatAge(env, now) {
 
 // ------------------------------------------------------------- wake email
 export function wakeEmailContent(pending, claimed) {
-  // No message text and no chat/user ids; fixed template only.
+  // Event data only: no message text, no chat/user ids, no directives.
   const reason = pending > 0 && claimed > 0 ? "pending+claimed"
     : claimed > 0 ? "claimed" : "pending";
-  const subject = reason === "pending"
-    ? "پیام تازه در بله — بیدار شو"
-    : "کار بی‌جواب در پل بله — بیدار شو";
+  const subject = "رویداد پل بله";
   const lines = [
-    "صاحب پل در بازوی بله پیام داد.",
-    `pending ابری: ${pending} | unanswered_claimed: ${claimed}`,
-    "صف ابری پل بله را drain کن (daemon با heartbeat وب‌هوک را پس می‌گیرد و صف را برمی‌دارد) و جواب را فقط در بله بده، نه در چت اصلی.",
+    "event: bale_bridge_wake",
+    `reason: ${reason}`,
+    `pending: ${pending}`,
+    `unanswered_claimed: ${claimed}`,
   ];
-  if (claimed > 0) {
-    lines.push("اگر pending ابری صفر است، «کاری نیست» نتیجه درست نیست: درخواستی claim شده و جوابش ثبت نشده؛ صف محلی و leaseها را بررسی و بازیابی کن، جواب دقیقاً یک بار.");
-  }
   return { subject, body: lines.join("\n"), reason };
 }
 

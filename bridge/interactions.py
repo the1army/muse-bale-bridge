@@ -243,9 +243,9 @@ def _who(brief: dict | None) -> str:
     return brief.get("first_name") or brief.get("title") or "someone"
 
 
-def context_instruction(forward=None, reply=None) -> str:
+def context_note(forward=None, reply=None) -> str:
     """One-line human summary so the worker notices the context even if
-    it only skims the request's instruction field."""
+    it only skims the request's context_note field."""
     parts = []
     if forward:
         src = (_who(forward.get("from_user") or forward.get("from_chat"))

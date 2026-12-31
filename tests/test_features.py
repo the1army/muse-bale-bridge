@@ -19,7 +19,7 @@ import bridge.daemon as daemon_module
 from bridge.config import DEFAULT_COMMANDS, Config, ConfigError, validate
 from bridge.daemon import (ALLOWED_UPDATES, BUTTON_CMDS, REPLY_BUTTONS,
                            Daemon, parse_usage_text, usage_reply)
-from bridge.interactions import (context_instruction,
+from bridge.interactions import (context_note,
                                  extract_forward_context,
                                  extract_reply_context,
                                  normalize_inline_keyboard,
@@ -150,8 +150,8 @@ check("external reply", extract_reply_context(
                                    "chat": {"id": -1, "type": "channel"}},
                         "message_id": 3}})["external"]["message_id"] == 3)
 check("no reply context", extract_reply_context({"text": "hi"}) is None)
-check("context instruction mentions forward",
-      "FORWARDED" in context_instruction(fc, rc))
+check("context note mentions forward",
+      "FORWARDED" in context_note(fc, rc))
 
 # --- bale client payloads (mock transport) --------------------------------------
 sent_payloads = []
@@ -283,7 +283,7 @@ req = queued(d)[0]
 check("request forward+reply context", req["is_forwarded"]
       and req["forward"]["from_chat"]["username"] == "news"
       and req["reply_to"]["message_id"] == 42 and req["is_owner"]
-      and "FORWARDED" in req["instruction"])
+      and "FORWARDED" in req["context_note"])
 # forwarded command is queued, never executed
 sent.clear()
 d.handle_message({"chat": {"id": OWNER}, "from": {"id": OWNER},

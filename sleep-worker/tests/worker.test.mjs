@@ -9,9 +9,9 @@ import worker, {
   wakeEmailContent, localCommandOf, isPrivateOwner,
   relayApiCall, relayUpload, relayDownload, validateRelayCall,
   minimalResult, RelayHub, ackRows, pendingRows, cleanupOldQueue,
-  deleteStatusBubble, processStatusCleanup,
+  deleteStatusBubble, processStatusCleanup, processLocalCommandRetries,
   Sha256Stream, _resetAuthBucketForTests, MAX_FILE_BYTES,
-  MAX_PUSH_ATTEMPTS,
+  MAX_PUSH_ATTEMPTS, DEDUPE_RETENTION_SECS,
 } from "../worker.js";
 
 const WH_SECRET = "wh-secret-test-" + "w".repeat(32);
@@ -30,14 +30,22 @@ class FakeStmt {
 
 class FakeDB {
   constructor() {
-    this.queue = []; this.meta = new Map(); this.local = new Set(); this.nextId = 1;
+    this.queue = []; this.meta = new Map(); this.local = new Map(); this.nextId = 1;
     this.idem = new Map(); this.nonces = new Map();
-    this.statusCleanup = new Map();
+    this.statusCleanup = new Map(); this.counters=new Map(); this.wd=null;
   }
   prepare(sql) { return new FakeStmt(this, sql); }
   exec(sql, a) {
     const done = (changes = 0, rows = []) => ({ meta: { changes }, rows });
     if (sql.startsWith("CREATE TABLE")) return done();
+    if (sql.startsWith("INSERT OR IGNORE INTO watchdog_state")) { if(!this.wd) this.wd={generation:0,lease_until:0,lease_owner:null,attempts:"[]",cooldown_until:0,circuit_open_until:0,backlog_streak:0,last_trigger:null,last_result:null,last_check_at:0,pending_before:null,pending_after:null}; return done(1); }
+    if (sql.startsWith("INSERT INTO obs_counters")) { this.counters.set(a[0],(this.counters.get(a[0])||0)+a[1]); return done(1); }
+    if (sql.startsWith("SELECT name,value FROM obs_counters")) return done(0,[...this.counters].map(([name,value])=>({name,value})));
+    if (sql.startsWith("SELECT generation,lease_until")) return done(0,this.wd?[this.wd]:[]);
+    if (sql.startsWith("UPDATE watchdog_state SET backlog_streak")) { this.wd.backlog_streak=a[0]; this.wd.last_check_at=a[1]; this.wd.last_error_date=a[2]; this.wd.last_error_category=a[3]; return done(1); }
+    if (sql.startsWith("UPDATE watchdog_state SET circuit_open_until")) { this.wd.circuit_open_until=a[0]; this.wd.last_trigger=a[1]; this.wd.last_result="circuit-open"; return done(1); }
+    if (sql.startsWith("UPDATE watchdog_state SET lease_until=?, lease_owner=?")) { if(this.wd.lease_until>a[2]) return done(0); this.wd.lease_until=a[0]; this.wd.lease_owner=a[1]; this.wd.generation++; return done(1); }
+    if (sql.startsWith("UPDATE watchdog_state SET lease_until=0")) { if(this.wd.lease_owner!==a[6]) return done(0); Object.assign(this.wd,{lease_until:0,lease_owner:null,attempts:a[0],cooldown_until:a[1],last_trigger:a[2],last_result:a[3],pending_before:a[4],pending_after:a[5]}); return done(1); }
     if (sql.startsWith("ALTER TABLE")) return done();
     if (sql.startsWith("SELECT done,status_message_id FROM queue")) {
       const r = this.queue.find((x) => x.update_id === a[0]);
@@ -81,7 +89,7 @@ class FakeDB {
     }
     if (sql.startsWith("INSERT OR IGNORE INTO local_commands")) {
       if (this.local.has(a[0])) return done(0);
-      this.local.add(a[0]); return done(1);
+      this.local.set(a[0], a[1]); return done(1);
     }
     if (sql === "SELECT COUNT(*) AS c FROM queue WHERE done=0") {
       return done(0, [{ c: this.queue.filter((r) => !r.done).length }]);
@@ -188,12 +196,28 @@ class FakeDB {
         (r) => !(r.done && r.acked_at !== null && r.acked_at < a[0]));
       return done(before - this.queue.length);
     }
+    if (sql.startsWith("UPDATE local_commands SET state='answer_failed'")) {
+      const cur = this.local.get(a[1]);
+      this.local.set(a[1], { ts: cur, state: "answer_failed", payload: a[0], attempts: 1 });
+      return done(1);
+    }
+    if (sql.startsWith("SELECT update_id,payload,attempts FROM local_commands")) {
+      return done(0, [...this.local].filter(([,v]) => v && v.state === "answer_failed")
+        .map(([update_id,v]) => ({ update_id, payload: v.payload, attempts: v.attempts })));
+    }
+    if (sql.startsWith("UPDATE local_commands")) return done(1);
     if (sql.startsWith("DELETE FROM local_commands WHERE update_id=?")) {
       return done(this.local.delete(a[0]) ? 1 : 0);
     }
-    if (sql.startsWith("DELETE FROM local_commands")) return done(0);
+    if (sql.startsWith("DELETE FROM local_commands")) {
+      let n = 0;
+      for (const [id, ts] of this.local) {
+        if ((typeof ts === 'number' ? ts : ts.ts) < a[0]) { this.local.delete(id); n++; }
+      }
+      return done(n);
+    }
     if (sql.startsWith("SELECT MAX(u) AS m FROM")) {
-      const ids = [...this.queue.map((r) => r.update_id), ...this.local];
+      const ids = [...this.queue.map((r) => r.update_id), ...this.local.keys()];
       return done(0, [{ m: ids.length ? Math.max(...ids) : null }]);
     }
     if (sql.startsWith("INSERT OR IGNORE INTO status_cleanup")) {
@@ -430,16 +454,13 @@ test("scheduled arms webhook only when asleep", async () => {
     "https://sleep.example.workers.dev/webhook/" + WH_SECRET);
 });
 
-test("local command send failure un-marks handled; redelivery retries", async () => {
+test("local command send failure keeps durable receipt; cron retries", async () => {
   const env = makeEnv(); baleCalls = []; baleFailSend = true;
   const r1 = await handleWebhookUpdate(env, msgUpdate(21, "/ping"), { smtp: noSmtp });
   assert.equal(r1.send_failed, true);
-  assert.equal(env.DB.local.has(21), false);
+  assert.equal(env.DB.local.get(21).state, "answer_failed");
   baleFailSend = false;
-  const r2 = await handleWebhookUpdate(env, msgUpdate(21, "/ping"), { smtp: noSmtp });
-  assert.equal(r2.local_command, "/ping");
-  assert.equal(r2.duplicate, undefined);
-  assert.equal(env.DB.local.has(21), true);
+  assert.equal(await processLocalCommandRetries(env, Math.floor(Date.now()/1000)), 1);
   const sends = baleCalls.filter((c) => c.url.endsWith("/sendMessage"));
   assert.equal(sends.length, 2);
 });
@@ -1067,6 +1088,33 @@ test("cleanup: payload older than 7d held+deleted+notified, nonces swept", async
     && /۷ روز/.test(c.body.text)));
 });
 
+test("dedupe retention >=30d aligned: done queue + local_commands x30", async () => {
+  assert.equal(DEDUPE_RETENTION_SECS, 30 * 86400);
+  for (let i = 0; i < 30; i++) {
+    const env = makeEnv();
+    const now = 1800000000 + i;
+    const ages = [7, 29, 30]; // days: all must survive cleanup
+    ages.forEach((d, j) => {
+      env.DB.queue.push({ id: j + 1, update_id: 10000 + i * 10 + j,
+        message_id: 1, chat_id: OWNER, user_id: OWNER, payload: null,
+        ts: now - d * 86400, done: 1, acked_at: now - d * 86400,
+        attempts: 0, lease_until: null, held: 0 });
+      env.DB.local.set(20000 + i * 10 + j, now - d * 86400);
+    });
+    // One row past the floor in each table: eligible for cleanup.
+    env.DB.queue.push({ id: 99, update_id: 30000 + i, message_id: 1,
+      chat_id: OWNER, user_id: OWNER, payload: null,
+      ts: now - 31 * 86400, done: 1, acked_at: now - 31 * 86400,
+      attempts: 0, lease_until: null, held: 0 });
+    env.DB.local.set(40000 + i, now - 31 * 86400);
+    assert.equal(await cleanupOldQueue(env, now), "cleaned");
+    assert.deepEqual(env.DB.queue.map((r) => r.update_id),
+      ages.map((_, j) => 10000 + i * 10 + j));
+    assert.deepEqual([...env.DB.local.keys()],
+      ages.map((_, j) => 20000 + i * 10 + j));
+  }
+});
+
 test("health reports depth/held/ages without message text", async () => {
   _resetAuthBucketForTests();
   const env = relayEnv();
@@ -1243,4 +1291,33 @@ test("relay upload setMyProfilePhoto sends attach://avatar, no chat_id", async (
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("controlled staging 500: triple-gated, before insert, counted", async () => {
+  _resetAuthBucketForTests();
+  for (let i = 0; i < 10; i++) {
+    const env = makeEnv({ STAGING_WEBHOOK_FAIL_500: "1",
+                          WEBHOOK_WATCHDOG_ENABLED: "1" });
+    env.DB.meta.set("staging_webhook_fail_500", "1");
+    const r = await worker.fetch(req("/webhook/" + WH_SECRET,
+      { method: "POST", body: msgUpdate(7000 + i, "x") }), env, {});
+    assert.equal(r.status, 500);
+    assert.equal(env.DB.queue.length, 0);
+    assert.equal(env.DB.counters.get("webhook_received") || 0, 0); // counted after receipt
+    assert.equal(env.DB.counters.get("webhook_rejected_controlled_500"), 1);
+    assert.equal(env.DB.counters.get("webhook_accepted") || 0, 0);
+  }
+  // Any gate off => normal insert path (capability off = live shape).
+  for (const over of [{}, { STAGING_WEBHOOK_FAIL_500: "1" },
+                      { WEBHOOK_WATCHDOG_ENABLED: "1" }]) {
+    const env = makeEnv(over);
+    env.DB.meta.set("staging_webhook_fail_500", "1");
+    env.DB.meta.set("relay_mode", "1");
+    env.DB.meta.set("last_poll", String(Math.floor(Date.now() / 1000)));
+    const r = await worker.fetch(req("/webhook/" + WH_SECRET,
+      { method: "POST", body: msgUpdate(7100, "x") }), env, {});
+    assert.equal(r.status, 200);
+    assert.equal(env.DB.queue.length, 1);
+  }
+  _resetAuthBucketForTests();
 });

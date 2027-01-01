@@ -9,6 +9,7 @@ WAKE_EMAIL = "agent@muse.ai"       # Muse Mail address to wake
 FROM_EMAIL = "owner@example.com"  # registration mailbox, verified owner in Muse Mail
 SMTP_HOST = "smtp.mail.yahoo.com"
 SMTP_PORT = "465"
+WEBHOOK_WATCHDOG_ENABLED = "0"  # webhook watchdog gate; default off, "1" only after observation
 WORKER_URL = "https://muse-bale-bridge-sleep.<YOUR-SUBDOMAIN>.workers.dev"
 
 # Sleep watchdog: every minute, if the daemon heartbeat stopped
@@ -44,3 +45,11 @@ new_sqlite_classes = ["RelayHub"]
 # WEBHOOK_SECRET / QUEUE_SECRET / RELAY_SECRET values come from the local
 # secrets.local.json (bridge.sleep_sync --gen-secrets); copy them in
 # the dashboard yourself, never through chat.
+
+[[durable_objects.bindings]]
+name = "INBOX_HUB"
+class_name = "InboxHub"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["InboxHub"]

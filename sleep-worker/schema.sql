@@ -3,7 +3,8 @@
 -- so applying this file is optional but makes the shape explicit.
 -- queue.payload holds the update JSON only until the daemon acks
 -- durable local queueing; the ack sets payload=NULL and only the
--- dedupe row (update_id) remains.
+-- dedupe row (update_id) remains. Dedupe rows (done queue rows and
+-- local_commands update_ids) are retained at least 30 days.
 CREATE TABLE IF NOT EXISTS queue(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   update_id INTEGER UNIQUE,

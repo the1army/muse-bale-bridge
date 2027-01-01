@@ -39,6 +39,8 @@
 // cloudflare:sockets is imported lazily in smtpSend so the module can
 // be unit-tested offline under plain Node with a mocked SMTP.
 
+import { watchdogTick, watchdogHealth, bumpCounter, ensureWatchdogSchema } from "./watchdog.js";
+
 export const LEASE_TTL = 35; // heartbeat lease seconds (10s beats)
 export const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 export const WAKE_MAX_PER_HOUR = 6;
@@ -53,7 +55,11 @@ export const HMAC_WINDOW_SECS = 300; // signed-request clock window
 export const PUSH_LEASE_SECS = 60; // row lease after a WS push
 export const MAX_PUSH_ATTEMPTS = 50; // then held + owner notified
 export const PENDING_PAYLOAD_TTL = 7 * 86400; // payload retention cap
+export const DEDUPE_RETENTION_SECS = 30 * 86400; // update_id uniqueness
 export const WS_BACKPRESSURE_BYTES = 1024 * 1024;
+export const INBOX_BACKOFF = [5, 15, 30, 60, 120, 300];
+export const INBOX_MAX_ATTEMPTS = 50;
+export const INBOX_MAX_ACTIVE = 1000;
 
 const BUTTON_CMDS = {
   "🏓 پینگ": "/ping",
@@ -108,6 +114,12 @@ export function ensureSchema(env) {
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS local_commands(
            update_id INTEGER PRIMARY KEY, ts INTEGER)`).run();
+      for (const col of ["state TEXT", "payload TEXT", "hash TEXT",
+                         "attempts INTEGER DEFAULT 0"]) {
+        await env.DB.prepare(
+          `ALTER TABLE local_commands ADD COLUMN ${col}`)
+          .run().catch(() => {});
+      }
       // Relay outbound idempotency: one row per logical send, with a
       // minimal result (ids only, never message text) so a retry
       // after a lost response returns the first result instead of
@@ -120,6 +132,7 @@ export function ensureSchema(env) {
            chat_id INTEGER, message_id INTEGER,
            attempts INTEGER DEFAULT 0, next_try INTEGER DEFAULT 0,
            ts INTEGER, PRIMARY KEY(chat_id, message_id))`).run();
+      await ensureWatchdogSchema(env);
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS idempotency(
            key TEXT PRIMARY KEY, method TEXT, state TEXT,
@@ -483,6 +496,22 @@ async function heartbeatAge(env, now) {
 export async function relayMode(env) {
   return (await getMeta(env, "relay_mode")) === "1";
 }
+// Staging-only controlled delivery failure for the Raha-approved
+// backlog test: capability env (staging deploy only) AND watchdog
+// gate AND a D1 meta switch must all be on. Default off everywhere;
+// live deploy binds the capability to "0".
+export async function controlledWebhookFail500(env) {
+  if (env.STAGING_WEBHOOK_FAIL_500 !== "1"
+      || env.WEBHOOK_WATCHDOG_ENABLED !== "1") return false;
+  return (await getMeta(env, "staging_webhook_fail_500")) === "1";
+}
+// Staging-only controlled PRIMARY insert failure (triple-gated like
+// the 500 flag): proves the fallback inbox receipt path live.
+export async function controlledPrimaryInsertFail(env) {
+  if (env.STAGING_WEBHOOK_FAIL_500 !== "1"
+      || env.WEBHOOK_WATCHDOG_ENABLED !== "1") return false;
+  return (await getMeta(env, "staging_primary_insert_fail")) === "1";
+}
 async function daemonAwake(env, now) {
   const age = await heartbeatAge(env, now);
   return age !== null && age < LEASE_TTL;
@@ -843,10 +872,118 @@ async function sendStatusBubble(env, chatId) {
   return mid;
 }
 
+export async function processLocalCommandRetries(env, now) {
+  let rows = [];
+  try {
+    const r = await env.DB.prepare(
+      "SELECT update_id,payload,attempts FROM local_commands WHERE state='answer_failed' AND payload IS NOT NULL LIMIT 20").all();
+    rows = r.results || [];
+  } catch (e) { return 0; }
+  let done = 0;
+  for (const row of rows) {
+    let upd = null;
+    try { upd = JSON.parse(row.payload); } catch (e) { continue; }
+    const cmd = upd.message ? localCommandOf(upd.message) : null;
+    if (!cmd) continue;
+    const answered = await handleLocalCommand(env, upd.message, cmd, now)
+      .catch(() => false);
+    if (answered) {
+      await env.DB.prepare(
+        "UPDATE local_commands SET state='answered', payload=NULL WHERE update_id=?")
+        .bind(row.update_id).run().catch(() => {});
+      done++;
+    } else if ((row.attempts || 0) >= 20) {
+      await env.DB.prepare(
+        "UPDATE local_commands SET state='dead_letter' WHERE update_id=?")
+        .bind(row.update_id).run().catch(() => {});
+      await alertOwner(env, "⚠️ پاسخ فرمان محلی پل به dead-letter رفت.").catch(() => {});
+    } else {
+      await env.DB.prepare(
+        "UPDATE local_commands SET attempts=COALESCE(attempts,0)+1 WHERE update_id=?")
+        .bind(row.update_id).run().catch(() => {});
+    }
+  }
+  return done;
+}
+
+// ------------------------------------------------- durable inbox fallback
+// Two-layer receipt: primary D1 insert is layer 1; if it (or any
+// pre-insert D1 read) throws, the raw payload is receipted in the
+// InboxHub Durable Object (SQLite, alarm mover) as layer 2, and only
+// then is HTTP 200 returned. Bale does NOT redeliver on 500 and does
+// not report pending for rejected updates (staging evidence), so a
+// durable receipt in THIS request is the only rescue point.
+export function inboxStub(env) {
+  if (!env.INBOX_HUB) return null;
+  try { return env.INBOX_HUB.get(env.INBOX_HUB.idFromName("main")); }
+  catch (e) { return null; }
+}
+export async function inboxReceipt(env, rec) {
+  const stub = inboxStub(env);
+  if (!stub) throw new Error("inbox-unavailable");
+  const r = await stub.fetch("https://inbox/receipt", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(rec) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok || !out.ok) throw new Error("inbox-receipt-failed");
+  return out;
+}
+export async function inboxState(env) {
+  const stub = inboxStub(env);
+  if (!stub) return null;
+  try {
+    const r = await stub.fetch("https://inbox/state");
+    return await r.json();
+  } catch (e) { return null; }
+}
+async function alertOwner(env, text) {
+  const owner = Number(env.ALLOWED_USER_ID);
+  if (!Number.isInteger(owner) || owner <= 0) return false;
+  const sent = await bale(env, "sendMessage",
+    { chat_id: owner, text }).catch(() => null);
+  return !!(sent && sent.ok);
+}
+// Wrap: run primary handler; on throw, receipt raw payload in inbox.
+export async function durableWebhook(env, upd, opts = {}) {
+  if (!upd || !Number.isInteger(upd.update_id)) {
+    const raw = opts.rawPayload || JSON.stringify(upd);
+    const hash = await sha256Hex(raw);
+    const out = await inboxReceipt(env, { key: "h:" + hash,
+      update_id: null, hash, payload: raw, state: "quarantine" });
+    return { ok: true, quarantined: true, duplicate: !!out.duplicate };
+  }
+  try {
+    return await handleWebhookUpdate(env, upd, opts);
+  } catch (e) {
+    const raw = opts.rawPayload || JSON.stringify(upd);
+    const hash = await sha256Hex(raw);
+    const uid = upd && Number.isInteger(upd.update_id)
+      ? upd.update_id : null;
+    try {
+      const out = await inboxReceipt(env, {
+        key: uid !== null ? "u:" + uid : "h:" + hash,
+        update_id: uid, hash, payload: raw,
+        state: uid !== null ? "inbox" : "quarantine" });
+      await bumpCounter(env, "inbox_fallback_received").catch(() => {});
+      await bumpCounter(env, "preinsert_error_primary").catch(() => {});
+      return { ok: true, queued: true, fallback_inbox: true,
+               duplicate: !!out.duplicate, pending: null, wake: "none" };
+    } catch (e2) {
+      await bumpCounter(env, "receipt_both_failed").catch(() => {});
+      await alertOwner(env,
+        "⚠️ رسید پیام در هر دو مسیر پل شکست خورد؛ یک پیام ممکن است "
+        + "گم شده باشد. زمان: " + new Date().toISOString()
+        + " hash: " + hash.slice(0, 12)).catch(() => {});
+      throw e2;
+    }
+  }
+}
+
 // --------------------------------------------------------------- webhook in
 export async function handleWebhookUpdate(env, upd, opts = {}) {
   const now = nowSec();
   if (!upd || !Number.isInteger(upd.update_id)) {
+    await bumpCounter(env, "webhook_rejected_bad_update");
     return { ok: true, ignored: "bad-update" };
   }
   const msg = upd.message || upd.edited_message || null;
@@ -856,6 +993,7 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   const gateMsg = actorMsg && actor
     ? { from: actor, chat: actorMsg.chat } : null;
   if (!gateMsg || !isPrivateOwner(gateMsg, env)) {
+    await bumpCounter(env, "webhook_rejected_not_owner");
     return { ok: true, ignored: "not-owner-private" };
   }
   await setMeta(env, "last_webhook_at", now).catch(() => {});
@@ -880,13 +1018,12 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
       }
       const answered = await handleLocalCommand(env, upd.message, cmd, now);
       if (!answered) {
-        // Send failed: un-mark handled so a Bale redelivery retries
-        // instead of the command being lost forever. (For /cancel
-        // the cloud rows are already acked; the retry just re-sends
-        // the confirmation text.)
+        // Keep the durable receipt: cron retries the answer from the
+        // stored payload; Bale redelivery is not a recovery path.
         await env.DB.prepare(
-          "DELETE FROM local_commands WHERE update_id=?"
-        ).bind(upd.update_id).run().catch(() => {});
+          "UPDATE local_commands SET state='answer_failed', payload=?, "
+          + "attempts=COALESCE(attempts,0)+1 WHERE update_id=?"
+        ).bind(JSON.stringify(upd), upd.update_id).run().catch(() => {});
         return { ok: true, local_command: cmd, queued: false,
                  wake: "none", send_failed: true };
       }
@@ -896,6 +1033,14 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   if (cq && cq.data === "__cancel__" && queueToDaemon) {
     queuedLocalCommand = "__cancel__";
   } else if (cq && cq.data === "__cancel__") {
+    // Durable receipt first; duplicate cancel is a no-op.
+    const cins = await env.DB.prepare(
+      "INSERT OR IGNORE INTO local_commands(update_id,ts) VALUES(?,?)"
+    ).bind(upd.update_id, now).run();
+    if (!(cins.meta && cins.meta.changes)) {
+      return { ok: true, local_command: "__cancel__", duplicate: true,
+               queued: false, wake: "none", cancelled: 0 };
+    }
     // Glass cancel under the status bubble: local, never queued.
     const chatId = actorMsg.chat.id;
     const before = Number(actorMsg.message_id) || 0;
@@ -932,12 +1077,19 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   }
   const messageId = actorMsg && Number.isInteger(actorMsg.message_id)
     ? actorMsg.message_id : null;
+  if (await controlledPrimaryInsertFail(env)) {
+    throw new Error("controlled-primary-insert-fail");
+  }
   const ins = await env.DB.prepare(
     "INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,payload,ts) "
     + "VALUES(?,?,?,?,?,?)"
   ).bind(upd.update_id, messageId, actorMsg.chat.id, actor.id,
          JSON.stringify(upd), now).run();
   const inserted = !!(ins.meta && ins.meta.changes);
+  // Ack (HTTP 200) only after a durable receipt (this insert, or the
+  // InboxHub fallback in durableWebhook). A 500 does NOT make Bale
+  // redeliver (proven in staging); it is only an error signal.
+  await bumpCounter(env, inserted ? "webhook_accepted" : "webhook_duplicate");
   // Live status bubble immediately, even in sleep. Edits get none
   // (the original bubble is still up). A redelivery whose bubble
   // send failed before retries here; a done row never re-bubbles.
@@ -1005,12 +1157,15 @@ export async function cleanupOldQueue(env, now) {
     ).bind(now - PENDING_PAYLOAD_TTL).run().catch(() => {});
     await notifyHeld(env, expiredCount, "expired").catch(() => {});
   }
-  const cutoff = now - 30 * 86400;
+  // Dedupe/uniqueness rows share one retention floor: done queue
+  // rows and local-command update_ids both survive at least 30 days,
+  // so a late redelivery cannot be processed twice.
+  const dedupeCutoff = now - DEDUPE_RETENTION_SECS;
   await env.DB.prepare(
     "DELETE FROM queue WHERE done=1 AND acked_at IS NOT NULL AND acked_at<?"
-  ).bind(cutoff).run();
+  ).bind(dedupeCutoff).run();
   await env.DB.prepare("DELETE FROM local_commands WHERE ts<?")
-    .bind(now - 7 * 86400).run();
+    .bind(dedupeCutoff).run();
   await env.DB.prepare(
     "DELETE FROM idempotency WHERE ts<?"
   ).bind(now - IDEMPOTENCY_TTL).run().catch(() => {});
@@ -1687,10 +1842,156 @@ export class RelayHub {
   }
 }
 
+// ------------------------------------------------- inbox Durable Object
+// Layer-2 durable receipt (SQLite). Alarm mover retries the primary
+// D1 insert with backoff; payload deleted only after confirmed
+// insert/duplicate, tombstone (key+hash) kept >=30 days.
+export class InboxHub {
+  constructor(ctx, env) {
+    this.ctx = ctx; this.env = env;
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS receipts(
+      key TEXT PRIMARY KEY, update_id INTEGER, hash TEXT, payload TEXT,
+      state TEXT, attempts INTEGER DEFAULT 0, next_try INTEGER DEFAULT 0,
+      created INTEGER, updated INTEGER, last_error TEXT)`);
+  }
+  sql() { return this.ctx.storage.sql; }
+  async schedule() {
+    const rows = [...this.sql().exec(
+      "SELECT MIN(next_try) AS m FROM receipts WHERE state='inbox'")];
+    const m = rows[0] && rows[0].m;
+    if (m) await this.ctx.storage.setAlarm(Math.max(Date.now(), m * 1000));
+  }
+  async fetch(req) {
+    const url = new URL(req.url);
+    const now = nowSec();
+    if (url.pathname === "/receipt" && req.method === "POST") {
+      const b = await req.json().catch(() => null);
+      if (!b || typeof b.key !== "string" || typeof b.payload !== "string"
+          || b.payload.length > MAX_WEBHOOK_BYTES
+          || typeof b.hash !== "string") {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const existing = [...this.sql().exec(
+        "SELECT hash,state FROM receipts WHERE key=?", b.key)][0];
+      if (existing) {
+        if (existing.hash !== b.hash) {
+          this.sql().exec(
+            "UPDATE receipts SET state='dead_letter', last_error='hash-conflict', updated=? WHERE key=?",
+            now, b.key);
+          await alertOwner(this.env,
+            "⚠️ تعارض hash رسید پل؛ رکورد به dead-letter رفت.").catch(() => {});
+          return Response.json({ ok: true, duplicate: true, conflict: true });
+        }
+        return Response.json({ ok: true, duplicate: true });
+      }
+      const active = [...this.sql().exec(
+        "SELECT COUNT(*) AS c FROM receipts WHERE state IN ('inbox','quarantine')")][0].c;
+      const state = active >= INBOX_MAX_ACTIVE ? "dead_letter"
+        : (b.state === "quarantine" ? "quarantine" : "inbox");
+      this.sql().exec(
+        "INSERT INTO receipts(key,update_id,hash,payload,state,attempts,next_try,created,updated) VALUES(?,?,?,?,?,0,?,?,?)",
+        b.key, b.update_id ?? null, b.hash, b.payload, state, now, now, now);
+      if (state === "dead_letter") {
+        await alertOwner(this.env,
+          "⚠️ صندوق رسید پل پر شد؛ رکورد تازه به dead-letter رفت.").catch(() => {});
+      }
+      await this.schedule();
+      return Response.json({ ok: true, duplicate: false, state });
+    }
+    if (url.pathname === "/state") {
+      const q = (st) => [...this.sql().exec(
+        "SELECT COUNT(*) AS c, MIN(created) AS m FROM receipts WHERE state=?", st)][0];
+      const inbox = q("inbox"), dead = q("dead_letter"), quar = q("quarantine");
+      return Response.json({ ok: true,
+        inbox_pending: inbox.c,
+        inbox_oldest_age_secs: inbox.m ? Math.max(0, now - inbox.m) : null,
+        inbox_dead_letter: dead.c, inbox_quarantine: quar.c });
+    }
+    if (url.pathname === "/replay" && req.method === "POST") {
+      const b = await req.json().catch(() => ({}));
+      const key = Number.isInteger(b.update_id) ? "u:" + b.update_id : b.key;
+      if (typeof key !== "string") return Response.json({ ok: false }, { status: 400 });
+      const cur = this.sql().exec(
+        "UPDATE receipts SET state='inbox', attempts=0, next_try=?, updated=? WHERE key=? AND payload IS NOT NULL",
+        now, now, key);
+      await this.schedule();
+      return Response.json({ ok: true, replayed: cur.rowsWritten || 0 });
+    }
+    return Response.json({ ok: false }, { status: 404 });
+  }
+  async alarm() {
+    const now = nowSec();
+    await ensureSchema(this.env).catch(() => {});
+    const due = [...this.sql().exec(
+      "SELECT key,update_id,hash,payload,attempts,created FROM receipts WHERE state='inbox' AND next_try<=? ORDER BY created LIMIT 50", now)];
+    for (const r of due) {
+      let upd = null;
+      try { upd = JSON.parse(r.payload); } catch (e) { /* quarantine below */ }
+      try {
+        if (!upd || !Number.isInteger(upd.update_id)) {
+          this.sql().exec("UPDATE receipts SET state='quarantine', updated=? WHERE key=?", now, r.key);
+          continue;
+        }
+        const msg = upd.message || upd.edited_message || null;
+        const cq = upd.callback_query || null;
+        const actorMsg = msg || (cq && cq.message) || null;
+        const actor = msg ? msg.from : cq ? cq.from : null;
+        const ins = await this.env.DB.prepare(
+          "INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,payload,ts) VALUES(?,?,?,?,?,?)"
+        ).bind(upd.update_id,
+               actorMsg && Number.isInteger(actorMsg.message_id) ? actorMsg.message_id : null,
+               actorMsg && actorMsg.chat ? actorMsg.chat.id : null,
+               actor ? actor.id : null, r.payload, r.created).run();
+        if (!(ins.meta && ins.meta.changes)) {
+          const row = await this.env.DB.prepare(
+            "SELECT payload FROM queue WHERE update_id=?")
+            .bind(upd.update_id).first().catch(() => null);
+          const existingHash = row && row.payload
+            ? await sha256Hex(row.payload) : null;
+          // Payload may already be acked/deleted: dedupe row alone is
+          // proof of prior receipt; hash check only when present.
+          if (existingHash && existingHash !== r.hash
+              && row.payload !== r.payload) {
+            this.sql().exec(
+              "UPDATE receipts SET state='dead_letter', last_error='hash-conflict', updated=? WHERE key=?",
+              now, r.key);
+            await alertOwner(this.env,
+              "⚠️ تعارض hash رسید پل هنگام انتقال؛ dead-letter شد.").catch(() => {});
+            continue;
+          }
+        }
+        this.sql().exec(
+          "UPDATE receipts SET state='moved', payload=NULL, updated=? WHERE key=?",
+          now, r.key);
+        await bumpCounter(this.env, "inbox_moved").catch(() => {});
+        await notifyRelay(this.env).catch(() => {});
+      } catch (e) {
+        const attempts = (r.attempts || 0) + 1;
+        if (attempts >= INBOX_MAX_ATTEMPTS || now - r.created >= 86400) {
+          this.sql().exec(
+            "UPDATE receipts SET state='dead_letter', attempts=?, last_error='move-failed', updated=? WHERE key=?",
+            attempts, now, r.key);
+          await alertOwner(this.env,
+            "⚠️ رسید پل پس از تلاش‌های داخلی به dead-letter رفت.").catch(() => {});
+        } else {
+          const wait = INBOX_BACKOFF[Math.min(attempts - 1, INBOX_BACKOFF.length - 1)];
+          this.sql().exec(
+            "UPDATE receipts SET attempts=?, next_try=?, last_error='move-failed', updated=? WHERE key=?",
+            attempts, now + wait, now, r.key);
+        }
+      }
+    }
+    // Retention: tombstones >=30d, dead payload 7d, quarantine 24h.
+    this.sql().exec("DELETE FROM receipts WHERE state='moved' AND updated<?", now - DEDUPE_RETENTION_SECS);
+    this.sql().exec("UPDATE receipts SET payload=NULL WHERE state='dead_letter' AND created<?", now - 7 * 86400);
+    this.sql().exec("UPDATE receipts SET payload=NULL, state='moved' WHERE state='quarantine' AND created<?", now - 86400);
+    await this.schedule();
+  }
+}
+
 // ------------------------------------------------------------------- main
 export default {
   async fetch(req, env, ctx) {
-    await ensureSchema(env);
     const url = new URL(req.url);
     const path = url.pathname;
     const now = nowSec();
@@ -1710,15 +2011,30 @@ export default {
       const secretOk = typeof env.WEBHOOK_SECRET === "string"
         && env.WEBHOOK_SECRET.length >= MIN_SECRET_LEN
         && (await timingSafeEqualStr(given, env.WEBHOOK_SECRET));
-      if (!secretOk) { noteAuthFailure(now); return deny(403); }
+      if (!secretOk) { noteAuthFailure(now);
+        await bumpCounter(env, "webhook_rejected_bad_secret")
+          .catch(() => {});
+        return deny(403); }
+      if (await controlledWebhookFail500(env).catch(() => false)) {
+        await bumpCounter(env, "webhook_rejected_controlled_500")
+          .catch(() => {});
+        return deny(500); // staging-only failure injection
+      }
       const raw = await readBodyCapped(req, MAX_WEBHOOK_BYTES);
       if (raw === null) return deny(413);
+      const rawText = new TextDecoder().decode(raw);
       let upd = null;
-      try { upd = JSON.parse(new TextDecoder().decode(raw)); }
-      catch (e) { /* malformed */ }
-      const result = await handleWebhookUpdate(env, upd);
-      return Response.json(result);
+      try { upd = JSON.parse(rawText); } catch (e) { /* malformed */ }
+      try {
+        const result = await durableWebhook(env, upd,
+          { rawPayload: rawText });
+        await bumpCounter(env, "webhook_received").catch(() => {});
+        return Response.json(result);
+      } catch (e) {
+        return deny(500); // both receipts failed; alert already tried
+      }
     }
+    await ensureSchema(env);
 
     const isRelayPath = path.startsWith("/relay/");
     // Upload signs the declared content hash instead of the body
@@ -1772,6 +2088,10 @@ export default {
         last_ack_age_secs: lastAck ? now - lastAck : null,
         last_bale_error: lastBaleError || null,
         relay_mode: await relayMode(env),
+        controlled_webhook_fail_500:
+          await controlledWebhookFail500(env),
+        watchdog: await watchdogHealth(env),
+        inbox: await inboxState(env),
         ws_connected: wsConnected,
         config: {
           bot_token: !!env.BOT_TOKEN,
@@ -1902,6 +2222,15 @@ export default {
       return stub.fetch(new Request("https://relay/ws", req));
     }
 
+    if (path === "/inbox/replay" && req.method === "POST") {
+      const stub = inboxStub(env);
+      if (!stub) return deny(503);
+      const r = await stub.fetch("https://inbox/replay", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parseBody()) });
+      return Response.json(await r.json().catch(() => ({ ok: false })),
+                           { status: r.status });
+    }
     if (path === "/setup" && req.method === "POST") {
       return Response.json({ ok: true, arm: await armWebhook(env) });
     }
@@ -1912,11 +2241,17 @@ export default {
       const info = await bale(env, "getWebhookInfo", {});
       const result = (info && info.result) || {};
       // Never echo the registered URL: it contains the webhook secret.
+      const errMsg = String(result.last_error_message || "")
+        .replace(/https?:\/\/\S+/g, "<url>").slice(0, 160);
       return Response.json({
         ok: !!(info && info.ok),
         webhook_set: !!result.url,
         url_matches_worker: !!result.url
           && result.url.startsWith(String(env.WORKER_URL || "") + "/webhook/"),
+        pending_update_count:
+          Math.max(0, Number(result.pending_update_count) || 0),
+        last_error_date: Number(result.last_error_date) || null,
+        last_error_message: errMsg || null,
       });
     }
     if (path === "/test-wake" && req.method === "POST") {
@@ -1930,18 +2265,33 @@ export default {
 
   async scheduled(event, env, ctx) {
     await ensureSchema(env);
+    await processLocalCommandRetries(env, nowSec()).catch(() => {});
     const now = nowSec();
     const age = await heartbeatAge(env, now);
     const asleep = age === null || age >= LEASE_TTL;
     let arm = "awake-no-arm";
-    if (await relayMode(env)) {
+    if (env.WEBHOOK_WATCHDOG_ENABLED === "1"
+        || await relayMode(env)) {
       // Relay: webhook is permanent. Cron only repairs drift
       // (hourly re-arm), retries the wake email while asleep and
       // cleans up; delivery is the WebSocket push, never cron.
-      const armed = (await getMeta(env, "webhook_armed")) === "1";
-      const armedAt = Number(await getMeta(env, "webhook_armed_at")) || 0;
-      arm = (!armed || now - armedAt >= 3600)
-        ? await armWebhook(env) : "already-armed";
+      if (env.WEBHOOK_WATCHDOG_ENABLED === "1") {
+        const wd = await watchdogTick(env, {
+          now, expectedUrl: webhookUrl(env),
+          lastWebhookAt: Number(await getMeta(env, "last_webhook_at")) || 0,
+          getInfo: async (e) => { const i = await bale(e, "getWebhookInfo", {});
+            return i && i.ok ? (i.result || {}) : null; },
+          arm: armWebhook,
+          alert: async (e, text) => bale(e, "sendMessage",
+            { chat_id: Number(e.ALLOWED_USER_ID), text }),
+        }).catch(() => ({ result: "watchdog-error" }));
+        arm = "watchdog:" + wd.result;
+      } else {
+        const armed = (await getMeta(env, "webhook_armed")) === "1";
+        const armedAt = Number(await getMeta(env, "webhook_armed_at")) || 0;
+        arm = (!armed || now - armedAt >= 3600)
+          ? await armWebhook(env) : "already-armed";
+      }
       await setMeta(env, "cron_last_tick", now).catch(() => {});
       await setMeta(env, "cron_arm", arm).catch(() => {});
       if (asleep) {

@@ -311,6 +311,38 @@ class BaleClient:
                          multipart=(b"".join(parts),
                                     f"multipart/form-data; boundary={boundary}"))
 
+    def set_profile_photo(self, path: Path) -> dict:
+        """setMyProfilePhoto (Bale docs): multipart with a photo
+        field {"type":"static","photo":"attach://avatar"} and the
+        JPEG uploaded under the name "avatar"."""
+        try:
+            size = path.stat().st_size
+        except OSError as e:
+            return {"ok": False, "error_code": 400,
+                    "description": f"cannot read file: {e}"}
+        if size > self.max_upload_bytes:
+            return {"ok": False, "error_code": 413,
+                    "description": f"file too large ({size} bytes, "
+                                   f"max {self.max_upload_bytes})"}
+        boundary = "----bridge" + uuid.uuid4().hex
+        mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+        safe_name = re.sub(r'["\r\n\\/\x00-\x1f]', "_", path.name) \
+            or "avatar.jpg"
+        photo = json.dumps({"type": "static",
+                            "photo": "attach://avatar"})
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f'name="photo"\r\n\r\n{photo}\r\n'.encode()
+            + f"--{boundary}\r\nContent-Disposition: form-data; "
+              f'name="avatar"; filename="{safe_name}"\r\n'
+              f"Content-Type: {mime}\r\n\r\n".encode()
+            + path.read_bytes() + b"\r\n"
+            + f"--{boundary}--\r\n".encode())
+        return self.call("setMyProfilePhoto", None, timeout=120,
+                         retry_only_429=True,
+                         multipart=(body, "multipart/form-data; "
+                                    f"boundary={boundary}"))
+
     def download_file(self, file_id: str, dest: Path, max_bytes: int,
                       progress=None, should_continue=None) -> dict:
         """getFile + bounded download, streamed to disk.

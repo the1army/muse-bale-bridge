@@ -1047,6 +1047,10 @@ const UPLOAD_FIELDS = {
   sendPhoto: "photo", sendVoice: "voice", sendAudio: "audio",
   sendVideo: "video", sendAnimation: "animation",
   sendDocument: "document",
+  // Bot profile photo: the file part is named "avatar" and the
+  // photo field carries {"type":"static","photo":"attach://avatar"}
+  // (Bale docs, setMyProfilePhoto). No chat_id is forwarded.
+  setMyProfilePhoto: "avatar",
 };
 
 export function validateRelayCall(env, method, params) {
@@ -1308,7 +1312,8 @@ export async function relayUpload(env, req, url) {
   }
   const size = Number(req.headers.get("content-length"));
   if (!field || chatId !== Number(env.ALLOWED_USER_ID)
-      || caption.length > 4096) {
+      || caption.length > 4096
+      || (method === "setMyProfilePhoto" && (caption || replyMarkup))) {
     return { status: 400, body: { ok: false, description: "bad-upload" } };
   }
   if (!Number.isInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
@@ -1340,7 +1345,12 @@ export async function relayUpload(env, req, url) {
     prefix += `--${boundary}\r\nContent-Disposition: form-data; `
       + `name="${name}"\r\n\r\n${value}\r\n`;
   };
-  addField("chat_id", chatId);
+  if (method === "setMyProfilePhoto") {
+    addField("photo", JSON.stringify(
+      { type: "static", photo: "attach://avatar" }));
+  } else {
+    addField("chat_id", chatId);
+  }
   if (caption) addField("caption", caption);
   if (replyMarkup) addField("reply_markup", JSON.stringify(replyMarkup));
   const mime = req.headers.get("content-type")

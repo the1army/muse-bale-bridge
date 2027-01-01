@@ -566,4 +566,21 @@ check("owner cancel stops the download retry loop",
       res["ok"] is False and res.get("cancelled") is True
       and not (TMP / "media" / "cancel.bin").exists())
 
+# -- set_profile_photo rides the relay upload path ---------------------------
+pp_client = RelayClient(cfg, transport=transport_ok, sleep=lambda s: None)
+pp_client.secret = "p" * 40
+pp_captured = {}
+def _pp_upload(query, path, size, mime, file_sha256=""):
+    pp_captured.update(query=query, size=size, mime=mime,
+                       sha=file_sha256)
+    return {"ok": True, "result": True}
+pp_client._upload_once = _pp_upload
+res = pp_client.set_profile_photo(src)
+check("set_profile_photo ok via relay upload", res["ok"] is True)
+check("set_profile_photo method + owner gate + hash",
+      pp_captured["query"]["method"] == "setMyProfilePhoto"
+      and pp_captured["query"]["chat_id"] == OWNER
+      and pp_captured["sha"]
+      == _hashlib.sha256(src.read_bytes()).hexdigest())
+
 print(f"ALL PASS ({PASS} checks)")

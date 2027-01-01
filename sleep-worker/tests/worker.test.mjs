@@ -1200,3 +1200,47 @@ test("download cut mid-stream errors instead of delivering partial", async () =>
     globalThis.fetch = realFetch;
   }
 });
+
+test("relay upload setMyProfilePhoto sends attach://avatar, no chat_id", async () => {
+  const env = relayEnv();
+  const seen = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const chunks = [];
+    const reader = init.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(Buffer.from(value));
+    }
+    seen.push({ url: String(url), body: Buffer.concat(chunks) });
+    return { ok: true, status: 200,
+             json: async () => ({ ok: true, result: true }) };
+  };
+  try {
+    const fileBytes = new TextEncoder().encode("jpeg-bytes");
+    const mkReq = (extra = "") => new Request(
+      "https://sleep.example.workers.dev/relay/upload"
+      + "?method=setMyProfilePhoto"
+      + `&chat_id=${OWNER}&filename=avatar.jpg${extra}`,
+      { method: "POST", body: fileBytes,
+        headers: { "Content-Type": "image/jpeg",
+                   "Content-Length": String(fileBytes.byteLength) } });
+    const req = mkReq("&idempotency_key=profile-photo-01");
+    const out = await relayUpload(env, req, new URL(req.url));
+    assert.equal(out.body.ok, true);
+    assert.match(seen[0].url, /setMyProfilePhoto$/);
+    assert.ok(seen[0].body.includes(
+      Buffer.from('{"type":"static","photo":"attach://avatar"}')));
+    assert.ok(seen[0].body.includes(Buffer.from('name="avatar"')));
+    assert.ok(seen[0].body.includes(Buffer.from("jpeg-bytes")));
+    assert.ok(!seen[0].body.includes(Buffer.from('name="chat_id"')));
+    // Caption on a profile photo is refused before forwarding.
+    const bad = mkReq("&caption=nope");
+    const refused = await relayUpload(env, bad, new URL(bad.url));
+    assert.equal(refused.status, 400);
+    assert.equal(seen.length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

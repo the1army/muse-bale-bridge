@@ -395,6 +395,43 @@ class RelayClient:
             self._sleep(min(float(retry_after) + 0.5, 120.0))
         return result
 
+    def set_profile_photo(self, path: Path, *,
+                          idempotency_key=None) -> dict:
+        """setMyProfilePhoto via the relay upload path. The owner
+        chat_id rides the query only as the Worker's gate; it is
+        not forwarded to Bale."""
+        owner = getattr(self.cfg, "owner_id", None)
+        try:
+            size = path.stat().st_size
+        except OSError as e:
+            return {"ok": False, "error_code": 400,
+                    "description": f"cannot read file: {e}"}
+        if size > self.max_upload_bytes:
+            return {"ok": False, "error_code": 413,
+                    "description": f"file too large ({size} bytes, "
+                                   f"max {self.max_upload_bytes})"}
+        if not self.base or not self.secret or not owner:
+            return {"ok": False, "network_error": True,
+                    "description": "relay not configured"}
+        hasher = hashlib.sha256()
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+        except OSError as e:
+            return {"ok": False, "error_code": 400,
+                    "description": f"cannot read file: {e}"}
+        query = {"method": "setMyProfilePhoto", "chat_id": owner,
+                 "filename": re.sub(r'["\r\n\\/]', "_", path.name)
+                 or "avatar.jpg",
+                 "idempotency_key": idempotency_key or uuid.uuid4().hex}
+        mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+        return self._upload_once(query, path, size, mime,
+                                 hasher.hexdigest())
+
     def _upload_once(self, query: dict, path: Path, size: int,
                      mime: str, file_sha256: str = "") -> dict:
         conn, parts = self._connection(timeout=180)

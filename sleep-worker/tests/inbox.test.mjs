@@ -51,6 +51,11 @@ class FakeDB {
     if(sql.startsWith("SELECT update_id,payload,attempts FROM local_commands"))
       return done(0,[...this.local].filter(([,v])=>v.state==="answer_failed").map(([update_id,v])=>({update_id,payload:v.payload,attempts:v.attempts})));
     if(sql.startsWith("UPDATE local_commands"))return done(1);
+    if(sql.startsWith("INSERT INTO visible_receipts")){this.receipts=this.receipts||new Map();const prev=this.receipts.get(a[0]);this.receipts.set(a[0],{update_id:a[0],chat_id:a[1],kind:a[2],state:prev&&prev.receipt_message_id&&!a[4]?prev.state:a[3],receipt_message_id:a[4]??(prev?prev.receipt_message_id:null),receipt_at:a[5]??(prev?prev.receipt_at:null),ts:a[6]});return done(1);}
+    if(sql.startsWith("INSERT OR IGNORE INTO owner_codes")){this.codes=this.codes||new Map();if(this.codes.has(a[0]))return done(0);this.codes.set(a[0],{code:a[0],content_hash:a[1],first_update_id:a[2],state:a[3],ts:a[4]});return done(1);}
+    if(sql.startsWith("SELECT content_hash,first_update_id,state FROM owner_codes")){const r=(this.codes||new Map()).get(a[0]);return done(0,r?[r]:[]);}
+    if(sql.startsWith("UPDATE owner_codes SET state='queued'")){const r=(this.codes||new Map()).get(a[2]);if(r&&r.first_update_id===a[3]){r.state="queued";r.receipt_message_id=a[0];r.receipt_at=a[1];return done(1);}return done(0);}
+    if(sql.startsWith("DELETE FROM owner_codes")){const r=(this.codes||new Map()).get(a[0]);if(r&&r.first_update_id===a[1]){this.codes.delete(a[0]);return done(1);}return done(0);}
     throw new Error("unhandled fake SQL: "+sql);
   }
 }

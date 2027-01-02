@@ -9,7 +9,11 @@ WAKE_EMAIL = "agent@muse.ai"       # Muse Mail address to wake
 FROM_EMAIL = "owner@example.com"  # registration mailbox, verified owner in Muse Mail
 SMTP_HOST = "smtp.mail.yahoo.com"
 SMTP_PORT = "465"
-WEBHOOK_WATCHDOG_ENABLED = "0"  # webhook watchdog gate; default off, "1" only after observation
+WEBHOOK_WATCHDOG_ENABLED = "0"  # staging gate; "1" only after review
+STAGING_WEBHOOK_FAIL_500 = "0"  # staging capability only; never "1" live
+GAP_RECOVERY_ENABLED = "0"      # gap getUpdates recovery gate
+OWNER_CODE_ENABLED = "0"        # owner-code suppression gate
+VISIBLE_RECEIPTS_ENABLED = "0"  # receipt rows + bubble claim gate
 WORKER_URL = "https://muse-bale-bridge-sleep.<YOUR-SUBDOMAIN>.workers.dev"
 
 # Sleep watchdog: every minute, if the daemon heartbeat stopped

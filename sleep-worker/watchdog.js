@@ -2,7 +2,11 @@
 // Disabled unless WEBHOOK_WATCHDOG_ENABLED === "1". Never logs the
 // webhook URL/secret; comparisons are by exact value in memory only
 // and state stores only categories/counts/timestamps.
-// Drain/getUpdates recovery is intentionally OFF in this design.
+// pending_update_count is RECORD-ONLY: staging evidence showed it
+// rising on successful delivery and not falling after ack, so it is
+// never a rearm or drain trigger here. Only a proven missing or
+// mismatched webhook URL triggers a rearm. Gap-triggered getUpdates
+// recovery lives in worker.js behind its own staging gate.
 export const WATCHDOG_COOLDOWN_SECS = 300;
 export const WATCHDOG_MAX_ATTEMPTS_PER_HOUR = 3;
 export const WATCHDOG_LEASE_SECS = 120;
@@ -25,19 +29,15 @@ export function classifyDeliveryError(info, now, lastWebhookAt) {
   return { fresh, ours, category: ours ? "our-endpoint" : "delivery" };
 }
 
-export function watchdogTrigger({ urlState, pending, backlogStreak,
-                                  deliveryError }) {
+export function watchdogTrigger({ urlState }) {
   // urlState: "match" | "missing" | "mismatch" | "unknown"
-  // Age alone is never an input here, by design.
+  // Age, pending_update_count, backlog streak and last_error are
+  // recorded for observability only and are never trigger inputs:
+  // pending proved unreliable in staging (rose on successful
+  // delivery, stayed after ack, stayed 0 for rejected updates).
   if (urlState === "missing" || urlState === "mismatch") {
     return "url-" + urlState; // even with pending === 0, one attempt
   }
-  if (urlState !== "match") return null;
-  if (pending > 0 && deliveryError && deliveryError.fresh
-      && !deliveryError.ours) {
-    return "delivery-error-backlog"; // first check
-  }
-  if (pending > 0 && backlogStreak >= 2) return "backlog-2-checks";
   return null;
 }
 
@@ -124,10 +124,12 @@ export async function watchdogHealth(env) {
       pending_after: s ? s.pending_after : null,
       circuit_open: !!(s && Number(s.circuit_open_until) > Math.floor(Date.now() / 1000)),
       counters: await readCounters(env),
+      pending_trigger_enabled: false, // record-only, see header
       drain_enabled: false,
     };
   } catch (e) {
     return { enabled: env.WEBHOOK_WATCHDOG_ENABLED === "1",
+             pending_trigger_enabled: false,
              drain_enabled: false, counters: {} };
   }
 }

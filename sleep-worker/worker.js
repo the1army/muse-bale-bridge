@@ -60,6 +60,25 @@ export const WS_BACKPRESSURE_BYTES = 1024 * 1024;
 export const INBOX_BACKOFF = [5, 15, 30, 60, 120, 300];
 export const INBOX_MAX_ATTEMPTS = 50;
 export const INBOX_MAX_ACTIVE = 1000;
+// Gap-triggered getUpdates recovery bounds (own gate, see
+// gapRecoveryEnabled): one recovery run receipts at most this many
+// updates in at most this many batches, then stops; a pending gap
+// retries from cron with backoff, at most GAP_RECOVERY_MAX_ATTEMPTS
+// empty/failed/noncontiguous runs before the still-unaccounted ids
+// are closed as unrecovered + alerted. Progress runs do not count
+// against the attempt cap.
+export const GAP_RECOVERY_MAX_UPDATES = 100;
+export const GAP_RECOVERY_BATCH = 50;
+export const GAP_RECOVERY_MAX_BATCHES = 3;
+export const GAP_RECOVERY_MAX_ATTEMPTS = 3;
+export const GAP_RECOVERY_BACKOFF = [60, 300, 900];
+export const GAP_LEASE_SECS = 120;
+// Owner-code claim that never reached the queue (crash/rollback
+// window) expires after this; a duplicate arriving while the first
+// claim is fresh is held as code_pending and resolved by cron
+// against the first claim's final state, never suppressed blind.
+export const OWNER_CODE_CLAIM_TTL = 600;
+export const BUBBLE_CLAIM_SECS = 120;
 
 const BUTTON_CMDS = {
   "🏓 پینگ": "/ping",
@@ -100,7 +119,9 @@ export function ensureSchema(env) {
       for (const col of ["attempts INTEGER DEFAULT 0",
                          "lease_until INTEGER",
                          "held INTEGER DEFAULT 0",
-                         "held_notified INTEGER DEFAULT 0"]) {
+                         "held_notified INTEGER DEFAULT 0",
+                         "bubble_claim TEXT",
+                         "bubble_claim_until INTEGER"]) {
         await env.DB.prepare(`ALTER TABLE queue ADD COLUMN ${col}`)
           .run().catch(() => {});
       }
@@ -132,6 +153,24 @@ export function ensureSchema(env) {
            chat_id INTEGER, message_id INTEGER,
            attempts INTEGER DEFAULT 0, next_try INTEGER DEFAULT 0,
            ts INTEGER, PRIMARY KEY(chat_id, message_id))`).run();
+      // Owner code registry: first claim of a code wins durably;
+      // a repeat of the same code+content is a duplicate (no second
+      // queue/effect), same code+different content is a conflict.
+      // Only the code, a content hash and receipt ids are stored,
+      // never message text.
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS owner_codes(
+           code TEXT PRIMARY KEY, content_hash TEXT,
+           first_update_id INTEGER, state TEXT, ts INTEGER,
+           receipt_message_id INTEGER, receipt_at INTEGER)`).run();
+      // Tracked visible receipt per update: bubble / local-command
+      // answer / callback ack / explicit fallback state, with the
+      // receipt message id and time when one was sent.
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS visible_receipts(
+           update_id INTEGER PRIMARY KEY, chat_id INTEGER,
+           kind TEXT, state TEXT, receipt_message_id INTEGER,
+           receipt_at INTEGER, ts INTEGER)`).run();
       await ensureWatchdogSchema(env);
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS idempotency(
@@ -496,7 +535,7 @@ async function heartbeatAge(env, now) {
 export async function relayMode(env) {
   return (await getMeta(env, "relay_mode")) === "1";
 }
-// Staging-only controlled delivery failure for the Raha-approved
+// Staging-only controlled delivery failure for the review-approved
 // backlog test: capability env (staging deploy only) AND watchdog
 // gate AND a D1 meta switch must all be on. Default off everywhere;
 // live deploy binds the capability to "0".
@@ -511,6 +550,26 @@ export async function controlledPrimaryInsertFail(env) {
   if (env.STAGING_WEBHOOK_FAIL_500 !== "1"
       || env.WEBHOOK_WATCHDOG_ENABLED !== "1") return false;
   return (await getMeta(env, "staging_primary_insert_fail")) === "1";
+}
+// Independent feature gates, each default OFF unless the deploy
+// binds it to "1" (staging deploy binds all three to "1"; live
+// binds all three to "0", so deploying this code live changes no
+// behaviour until a separate reviewed gate flip):
+//  - GAP_RECOVERY_ENABLED: gap detection + getUpdates recovery.
+//    Separate from the staging capability above, which now only
+//    controls failure injection / synthetic / probe endpoints.
+//  - OWNER_CODE_ENABLED: owner-code claim + duplicate/conflict
+//    suppression. Off = coded messages queue like any other.
+//  - VISIBLE_RECEIPTS_ENABLED: visible_receipts rows + atomic
+//    status-bubble claim. Off = legacy bubble behaviour, no rows.
+export function gapRecoveryGate(env) {
+  return env.GAP_RECOVERY_ENABLED === "1";
+}
+export function ownerCodeEnabled(env) {
+  return env.OWNER_CODE_ENABLED === "1";
+}
+export function visibleReceiptsEnabled(env) {
+  return env.VISIBLE_RECEIPTS_ENABLED === "1";
 }
 async function daemonAwake(env, now) {
   const age = await heartbeatAge(env, now);
@@ -527,6 +586,21 @@ export async function ackRows(env, ids, now) {
       + "WHERE id=? AND done=0"
     ).bind(now, id).run();
     acked += (res.meta && res.meta.changes) || 0;
+  }
+  if (acked && ownerCodeEnabled(env)) {
+    // Acked = durably queued locally: the code's work is accepted,
+    // so later duplicates stay suppressed (state done, not released
+    // by a subsequent cloud-queue cancel).
+    const marks = ids.filter((i) => Number.isInteger(i))
+      .map(() => "?").join(",");
+    if (marks) {
+      await env.DB.prepare(
+        "UPDATE owner_codes SET state='done' WHERE state IN "
+        + "('claimed','queued') AND first_update_id IN "
+        + `(SELECT update_id FROM queue WHERE id IN (${marks}))`
+      ).bind(...ids.filter((i) => Number.isInteger(i))).run()
+        .catch(() => {});
+    }
   }
   if (acked) await setMeta(env, "last_ack_at", now).catch(() => {});
   if ((await pendingCount(env)) === 0) {
@@ -807,7 +881,7 @@ export function isPrivateOwner(msg, env) {
   return userId === allowed && chatId === allowed;
 }
 
-async function handleLocalCommand(env, msg, cmd, now) {
+async function handleLocalCommand(env, msg, cmd, now, opts = {}) {
   const chatId = msg.chat.id;
   const age = await heartbeatAge(env, now);
   const awake = age !== null && age < LEASE_TTL;
@@ -840,11 +914,21 @@ async function handleLocalCommand(env, msg, cmd, now) {
     for (const r of (bubbles && bubbles.results) || []) {
       await deleteStatusBubble(env, chatId, r.status_message_id, now);
     }
+    const doomed = await env.DB.prepare(
+      "SELECT update_id FROM queue WHERE done=0 AND chat_id=? "
+      + "AND message_id<?"
+    ).bind(chatId, Number(msg.message_id) || 0).all().catch(() => null);
     const res = await env.DB.prepare(
       "UPDATE queue SET done=1, acked_at=?, payload=NULL WHERE done=0 AND chat_id=? "
       + "AND message_id<?"
     ).bind(now, chatId, Number(msg.message_id) || 0).run();
     const n = (res.meta && res.meta.changes) || 0;
+    // Cancelled work releases its owner code: a resend of the same
+    // coded message must queue again, not be suppressed as a
+    // duplicate of work that will never run.
+    await releaseOwnerCodes(env,
+      ((doomed && doomed.results) || []).map((r) => r.update_id),
+      "cancel").catch(() => {});
     await deleteMeta(env, "wake_backoff_state").catch(() => {});
     // Sleep cancel can only reach the cloud queue: work already
     // drained into the local queue before sleep is NOT cancelled
@@ -857,8 +941,14 @@ async function handleLocalCommand(env, msg, cmd, now) {
     text = "سلام! پیام بفرست؛ اگر خواب باشم با ایمیل بیدار می‌شم و همین‌جا جواب می‌دم.\n"
       + "دستورهای محلی: /ping /status /tokens /cancel";
   }
+  if (opts.suppressVisible) {
+    return { text, message_id: null, suppressed: true };
+  }
   const sent = await bale(env, "sendMessage", { chat_id: chatId, text });
-  return sent && sent.ok ? text : null;
+  if (!sent || !sent.ok) return null;
+  const mid = sent.result && Number.isInteger(sent.result.message_id)
+    ? sent.result.message_id : null;
+  return { text, message_id: mid };
 }
 
 async function sendStatusBubble(env, chatId) {
@@ -884,9 +974,40 @@ export async function processLocalCommandRetries(env, now) {
     let upd = null;
     try { upd = JSON.parse(row.payload); } catch (e) { continue; }
     const cmd = upd.message ? localCommandOf(upd.message) : null;
-    if (!cmd) continue;
-    const answered = await handleLocalCommand(env, upd.message, cmd, now)
-      .catch(() => false);
+    let answered = null;
+    if (cmd) {
+      answered = await handleLocalCommand(env, upd.message, cmd, now)
+        .catch(() => null);
+      if (answered) {
+        await recordVisibleReceipt(env, {
+          update_id: row.update_id, chat_id: upd.message.chat.id,
+          kind: "local_command", state: "answered",
+          receipt_message_id: answered.message_id, receipt_at: now });
+      }
+    } else if (upd.message && ownerCodeEnabled(env)
+               && ownerCodeOf(upd.message)) {
+      // Owner-code duplicate/conflict notice whose first send failed.
+      // Recheck without recounting the duplicate; a claim that is
+      // back to "first" means the original was rolled back and this
+      // update was never queued, so queue it now instead of
+      // marking it answered into the void. A still-fresh first
+      // claim ("pending") keeps retrying.
+      const claim = await claimOwnerCode(env, upd, now,
+                                         { countDuplicate: false,
+                                           countPending: false })
+        .catch(() => null);
+      if (claim && (claim.state === "duplicate"
+                    || claim.state === "conflict")) {
+        const notice = await sendOwnerCodeNotice(env, upd, claim, now, {})
+          .catch(() => null);
+        if (notice && notice.state !== "failed") answered = notice;
+      } else if (claim && claim.state === "first"
+                 && claim.first_update_id === upd.update_id) {
+        const r = await handleWebhookUpdate(env, upd, {})
+          .catch(() => null);
+        if (r && (r.queued || r.duplicate)) answered = r;
+      }
+    }
     if (answered) {
       await env.DB.prepare(
         "UPDATE local_commands SET state='answered', payload=NULL WHERE update_id=?")
@@ -896,6 +1017,13 @@ export async function processLocalCommandRetries(env, now) {
       await env.DB.prepare(
         "UPDATE local_commands SET state='dead_letter' WHERE update_id=?")
         .bind(row.update_id).run().catch(() => {});
+      await recordVisibleReceipt(env, {
+        update_id: row.update_id,
+        chat_id: upd.message && upd.message.chat ? upd.message.chat.id : null,
+        kind: cmd ? "local_command" : "owner_code_notice",
+        state: "dead_letter", receipt_message_id: null,
+        receipt_at: now }).catch(() => {});
+      await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
       await alertOwner(env, "⚠️ پاسخ فرمان محلی پل به dead-letter رفت.").catch(() => {});
     } else {
       await env.DB.prepare(
@@ -904,6 +1032,1001 @@ export async function processLocalCommandRetries(env, now) {
     }
   }
   return done;
+}
+
+// Resolve owner-code duplicates/conflicts that arrived while the
+// first claim was still in flight (state code_pending, payload
+// stored). Exactly one final outcome per held update: first claim
+// queued/done -> explicit duplicate/conflict notice; first claim
+// rolled back or expired -> this update queues as the new first.
+// Nothing is suppressed on the word of an unfinished claim.
+export async function processOwnerCodePending(env, now) {
+  if (!ownerCodeEnabled(env)) return 0;
+  let rows = [];
+  try {
+    const r = await env.DB.prepare(
+      "SELECT update_id,payload,attempts,ts FROM local_commands "
+      + "WHERE state='code_pending' AND payload IS NOT NULL LIMIT 20").all();
+    rows = r.results || [];
+  } catch (e) { return 0; }
+  let done = 0;
+  for (const row of rows) {
+    let upd = null;
+    try { upd = JSON.parse(row.payload); } catch (e) { continue; }
+    if (!upd.message || !ownerCodeOf(upd.message)) continue;
+    const claim = await claimOwnerCode(env, upd, now,
+                                       { countDuplicate: false,
+                                         countPending: false })
+      .catch(() => null);
+    let resolved = null;
+    if (claim && (claim.state === "duplicate"
+                  || claim.state === "conflict")) {
+      const notice = await sendOwnerCodeNotice(env, upd, claim, now, {})
+        .catch(() => null);
+      if (notice && notice.state !== "failed") {
+        resolved = notice;
+        await bumpCounter(env, "owner_code_" + claim.state).catch(() => {});
+      }
+    } else if (claim && claim.state === "first") {
+      const r = await handleWebhookUpdate(env, upd, {}).catch(() => null);
+      if (r && (r.queued || r.duplicate)) resolved = r;
+    }
+    if (resolved) {
+      await env.DB.prepare(
+        "UPDATE local_commands SET state='answered', payload=NULL WHERE update_id=?")
+        .bind(row.update_id).run().catch(() => {});
+      await bumpCounter(env, "owner_code_pending_resolved").catch(() => {});
+      done++;
+    } else if (now - (Number(row.ts) || now) > 3600) {
+      await env.DB.prepare(
+        "UPDATE local_commands SET state='dead_letter' WHERE update_id=?")
+        .bind(row.update_id).run().catch(() => {});
+      await recordVisibleReceipt(env, {
+        update_id: row.update_id, chat_id: upd.message.chat.id,
+        kind: "owner_code_pending", state: "dead_letter",
+        receipt_message_id: null, receipt_at: now }).catch(() => {});
+      await alertOwner(env,
+        "⚠️ پیام کددار پل پس از یک ساعت تعیین تکلیف نشد؛ دوباره بفرست.")
+        .catch(() => {});
+    } else {
+      await env.DB.prepare(
+        "UPDATE local_commands SET attempts=COALESCE(attempts,0)+1 WHERE update_id=?")
+        .bind(row.update_id).run().catch(() => {});
+    }
+  }
+  return done;
+}
+
+// Retry status bubbles whose send failed or whose claim holder
+// died before sending (expired bubble claim). Only rows with an
+// explicit failed/pending/fallback receipt are retried, so
+// synthetic, daemon-queued-local and edit rows never gain a bubble
+// they deliberately did not get.
+export async function processBubbleRetries(env, now) {
+  if (!visibleReceiptsEnabled(env)) return 0;
+  let rows = [];
+  try {
+    const r = await env.DB.prepare(
+      "SELECT q.update_id,q.chat_id,q.payload FROM queue q "
+      + "JOIN visible_receipts v ON v.update_id=q.update_id "
+      + "WHERE q.done=0 AND q.status_message_id IS NULL "
+      + "AND q.payload IS NOT NULL "
+      + "AND (q.bubble_claim IS NULL OR q.bubble_claim_until<=?) "
+      + "AND v.state IN ('failed','bubble_claim_pending','fallback_inbox') "
+      + "ORDER BY q.update_id LIMIT 20").bind(now).all();
+    rows = r.results || [];
+  } catch (e) { return 0; }
+  let done = 0;
+  for (const row of rows) {
+    let upd = null;
+    try { upd = JSON.parse(row.payload); } catch (e) { continue; }
+    const msg = upd.message || null;
+    const cq = upd.callback_query || null;
+    if (!msg && !cq) continue;
+    if (msg && localCommandOf(msg)) continue;
+    if (cq && cq.data === "__cancel__") continue;
+    const out = await claimAndSendBubble(
+      env, upd, row.chat_id, now, "bubble").catch(() => null);
+    if (out && out.statusMessageId) done++;
+  }
+  return done;
+}
+
+// ------------------------------------------- visible receipt + owner code
+// Every owner update path ends with a tracked visible receipt (the
+// status bubble, a local-command answer, a callback ack, an
+// owner-code notice) or an explicit fallback state recorded in
+// visible_receipts + counters. Recording is best-effort and never
+// breaks delivery; the returned receipt object always says which.
+// Gated by VISIBLE_RECEIPTS_ENABLED (default off live).
+export async function recordVisibleReceipt(env, rec) {
+  const now = rec.receipt_at || nowSec();
+  const out = { kind: rec.kind, state: rec.state,
+                receipt_message_id: rec.receipt_message_id ?? null,
+                receipt_at: rec.receipt_message_id ? now : null };
+  if (!visibleReceiptsEnabled(env)) {
+    out.recorded = false; out.gated = true;
+    return out;
+  }
+  try {
+    // A later id-less state (duplicate_no_second, pending claim)
+    // never overwrites a receipt that was actually sent; a later
+    // sent receipt (final owner-code notice, retried bubble)
+    // replaces an earlier one.
+    await env.DB.prepare(
+      "INSERT INTO visible_receipts(update_id,chat_id,kind,state,"
+      + "receipt_message_id,receipt_at,ts) VALUES(?,?,?,?,?,?,?) "
+      + "ON CONFLICT(update_id) DO UPDATE SET "
+      + "kind=CASE WHEN visible_receipts.receipt_message_id IS NOT NULL "
+      + "AND excluded.receipt_message_id IS NULL "
+      + "THEN visible_receipts.kind ELSE excluded.kind END, "
+      + "state=CASE WHEN visible_receipts.receipt_message_id IS NOT NULL "
+      + "AND excluded.receipt_message_id IS NULL "
+      + "THEN visible_receipts.state ELSE excluded.state END, "
+      + "chat_id=COALESCE(excluded.chat_id, visible_receipts.chat_id), "
+      + "receipt_message_id=COALESCE(excluded.receipt_message_id,"
+      + "visible_receipts.receipt_message_id), "
+      + "receipt_at=COALESCE(excluded.receipt_at,"
+      + "visible_receipts.receipt_at), "
+      + "ts=CASE WHEN visible_receipts.receipt_message_id IS NOT NULL "
+      + "AND excluded.receipt_message_id IS NULL "
+      + "THEN visible_receipts.ts ELSE excluded.ts END"
+    ).bind(rec.update_id, rec.chat_id ?? null, rec.kind, rec.state,
+           rec.receipt_message_id ?? null,
+           rec.receipt_message_id ? now : null, now).run();
+    out.recorded = true;
+  } catch (e) {
+    out.recorded = false;
+    await bumpCounter(env, "visible_receipt_record_failed").catch(() => {});
+  }
+  if (rec.state === "failed") {
+    await bumpCounter(env, "visible_receipt_failed").catch(() => {});
+  }
+  return out;
+}
+
+// Atomic status-bubble claim: exactly one concurrent delivery of an
+// update may send the bubble. The claim is a CAS on the queue row
+// (status_message_id IS NULL + no live claim) taken BEFORE sending;
+// the winner stores the bubble id under its claim token, a failed
+// send releases the claim so redelivery/cron retries, and a holder
+// that dies mid-send leaves an expiring claim cron reclaims. The
+// loser records an explicit bubble_claim_pending receipt row; the
+// winner's sent/failed row then replaces it.
+export async function claimAndSendBubble(env, upd, chatId, now, kind) {
+  if (!visibleReceiptsEnabled(env)) {
+    // Legacy path (gate off): send if no bubble id stored yet.
+    const row = await env.DB.prepare(
+      "SELECT done,status_message_id FROM queue WHERE update_id=?"
+    ).bind(upd.update_id).first().catch(() => null);
+    if (!row || row.done) {
+      return { statusMessageId: null,
+               receipt: await recordVisibleReceipt(env, {
+                 update_id: upd.update_id, chat_id: chatId, kind,
+                 state: "duplicate_no_second",
+                 receipt_message_id: null, receipt_at: now }) };
+    }
+    let mid = row.status_message_id || null;
+    if (!mid) {
+      mid = await sendStatusBubble(env, chatId);
+      if (mid) {
+        await env.DB.prepare(
+          "UPDATE queue SET status_message_id=? WHERE update_id=? "
+          + "AND status_message_id IS NULL"
+        ).bind(mid, upd.update_id).run().catch(() => {});
+      }
+    }
+    return { statusMessageId: mid,
+             receipt: await recordVisibleReceipt(env, {
+               update_id: upd.update_id, chat_id: chatId, kind,
+               state: mid ? "sent" : "failed",
+               receipt_message_id: mid, receipt_at: now }) };
+  }
+  const row = await env.DB.prepare(
+    "SELECT done,status_message_id,bubble_claim,bubble_claim_until "
+    + "FROM queue WHERE update_id=?"
+  ).bind(upd.update_id).first().catch(() => null);
+  if (!row || row.done) {
+    return { statusMessageId: null,
+             receipt: await recordVisibleReceipt(env, {
+               update_id: upd.update_id, chat_id: chatId, kind,
+               state: "duplicate_no_second",
+               receipt_message_id: null, receipt_at: now }) };
+  }
+  if (row.status_message_id) {
+    return { statusMessageId: row.status_message_id,
+             receipt: await recordVisibleReceipt(env, {
+               update_id: upd.update_id, chat_id: chatId, kind,
+               state: "sent",
+               receipt_message_id: row.status_message_id,
+               receipt_at: now }) };
+  }
+  const token = "bub-" + now + "-"
+    + Math.random().toString(36).slice(2, 12);
+  const claim = await env.DB.prepare(
+    "UPDATE queue SET bubble_claim=?, bubble_claim_until=? "
+    + "WHERE update_id=? AND done=0 AND status_message_id IS NULL "
+    + "AND (bubble_claim IS NULL OR bubble_claim_until<=?)"
+  ).bind(token, now + BUBBLE_CLAIM_SECS, upd.update_id, now).run()
+    .catch(() => null);
+  if (!claim || !(claim.meta && claim.meta.changes)) {
+    await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
+    return { statusMessageId: null, claimedByOther: true,
+             receipt: await recordVisibleReceipt(env, {
+               update_id: upd.update_id, chat_id: chatId, kind,
+               state: "bubble_claim_pending",
+               receipt_message_id: null, receipt_at: now }) };
+  }
+  const mid = await sendStatusBubble(env, chatId).catch(() => null);
+  if (mid) {
+    const stored = await env.DB.prepare(
+      "UPDATE queue SET status_message_id=?, bubble_claim=NULL, "
+      + "bubble_claim_until=NULL WHERE update_id=? AND bubble_claim=?"
+    ).bind(mid, upd.update_id, token).run().catch(() => null);
+    if (!stored || !(stored.meta && stored.meta.changes)) {
+      // Row cancelled or claim stolen after expiry while sending:
+      // this bubble is an orphan, delete it instead of leaving a
+      // second hanging bubble.
+      await deleteStatusBubble(env, chatId, mid, now).catch(() => {});
+      await bumpCounter(env, "bubble_orphan_deleted").catch(() => {});
+      return { statusMessageId: null, orphanDeleted: true,
+               receipt: await recordVisibleReceipt(env, {
+                 update_id: upd.update_id, chat_id: chatId, kind,
+                 state: "duplicate_no_second",
+                 receipt_message_id: null, receipt_at: now }) };
+    }
+    return { statusMessageId: mid,
+             receipt: await recordVisibleReceipt(env, {
+               update_id: upd.update_id, chat_id: chatId, kind,
+               state: "sent", receipt_message_id: mid,
+               receipt_at: now }) };
+  }
+  await env.DB.prepare(
+    "UPDATE queue SET bubble_claim=NULL, bubble_claim_until=NULL "
+    + "WHERE update_id=? AND bubble_claim=?"
+  ).bind(upd.update_id, token).run().catch(() => {});
+  return { statusMessageId: null,
+           receipt: await recordVisibleReceipt(env, {
+             update_id: upd.update_id, chat_id: chatId, kind,
+             state: "failed", receipt_message_id: null,
+             receipt_at: now }) };
+}
+
+// Owner code registry. A coded owner message carries a short code
+// ANCHORED at the start of the text/caption, e.g. «کد F-135 …»,
+// "code F-135 …", "#F-135 …", optionally after a «تکرار:» resend
+// marker. Anchoring + a separator boundary after the token means
+// ordinary prose that merely mentions a code ("decode F-135",
+// "barcode F-135", «کدخدا F-135», a code mid-sentence, a URL
+// fragment) never registers and is never suppressed. The token must
+// contain a digit ("code review" never registers). Caption-coded
+// media registers too; the content identity includes the media
+// file_unique_id when present, so same caption + different file is
+// an explicit conflict, not a silent duplicate. Edited messages
+// never claim (callers only pass upd.message): an edit is not a
+// resend and queues as an edit with its explicit receipt state.
+// First claim wins durably (owner_codes PK); a repeat of the same
+// code with the same content is a duplicate (no second
+// queue/effect), the same code with different content is an
+// explicit conflict (not queued) — but only once the first claim
+// is durably queued/done. While the first claim is still in flight
+// the repeat is "pending" and held for cron resolution (see
+// processOwnerCodePending). Cancelled/expired work releases its
+// code; a claim that never queued expires. Only code + content
+// hash are stored, never text. Gated by OWNER_CODE_ENABLED.
+const OWNER_CODE_RE =
+  /^\s*(?:تکرار\s*[:：]?\s*)?(?:(?:کد|code)\s*[:：]?\s*([A-Za-z]{1,8}[-_]?\d{1,9}[A-Za-z]{0,4}(?:[-_][A-Za-z0-9]{1,8})?)|#([A-Za-z]{1,8}[-_]?\d{1,9}[A-Za-z]{0,4}(?:[-_][A-Za-z0-9]{1,8})?))(?=$|[\s:：،,؛;.؛!؟?()[\]{}«»"'])/i;
+function normalizeDigits(text) {
+  return String(text || "")
+    .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x6f0))
+    .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x660));
+}
+function mediaIdentity(msg) {
+  const pick = (o) => o && (o.file_unique_id || o.file_id) || null;
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    return pick(msg.photo[msg.photo.length - 1]);
+  }
+  for (const k of ["document", "voice", "video", "audio",
+                   "animation", "sticker", "video_note"]) {
+    const id = pick(msg[k]);
+    if (id) return id;
+  }
+  return null;
+}
+export function ownerCodeOf(msg) {
+  if (!msg || msg.forward_from || msg.forward_from_chat
+      || msg.forward_sender_name || msg.forward_origin) return null;
+  const raw = normalizeDigits(
+    typeof msg.text === "string" ? msg.text
+      : typeof msg.caption === "string" ? msg.caption : "");
+  const m = raw.match(OWNER_CODE_RE);
+  if (!m) return null;
+  const code = (m[1] || m[2]).toUpperCase().replace(/_/g, "-");
+  // Content identity ignores the anchored code phrase itself (the
+  // «تکرار:» marker is part of the match), so a safe resend hashes
+  // identically.
+  const content = raw.slice(m[0].length)
+    .replace(/\s+/g, " ").trim();
+  const media = mediaIdentity(msg);
+  return { code, content,
+           hashInput: media ? content + "\nmedia:" + media : content,
+           media: !!media };
+}
+export async function claimOwnerCode(env, upd, now, opts = {}) {
+  if (!ownerCodeEnabled(env)) return null;
+  const parsed = ownerCodeOf(upd && upd.message);
+  if (!parsed) return null;
+  const hash = await sha256Hex(parsed.hashInput);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ins = await env.DB.prepare(
+      "INSERT OR IGNORE INTO owner_codes(code,content_hash,"
+      + "first_update_id,state,ts) VALUES(?,?,?,?,?)"
+    ).bind(parsed.code, hash, upd.update_id, "claimed", now).run();
+    if (ins.meta && ins.meta.changes) {
+      await bumpCounter(env, "owner_code_first").catch(() => {});
+      return { code: parsed.code, state: "first",
+               first_update_id: upd.update_id };
+    }
+    const row = await env.DB.prepare(
+      "SELECT content_hash,first_update_id,state,ts FROM owner_codes WHERE code=?"
+    ).bind(parsed.code).first();
+    if (!row) continue; // released between insert and read: retry
+    if (row.first_update_id === upd.update_id) {
+      return { code: parsed.code, state: "first",
+               first_update_id: upd.update_id, row_state: row.state };
+    }
+    if (row.state === "claimed") {
+      // First claim not yet proven queued. If its queue row exists
+      // it did land: promote and treat as queued. If the claim is
+      // stale with no queue row, expire it (CAS on the exact row)
+      // and retry as first. Otherwise hold as pending.
+      const q = await env.DB.prepare(
+        "SELECT done,status_message_id FROM queue WHERE update_id=?"
+      ).bind(row.first_update_id).first().catch(() => null);
+      if (q) {
+        await env.DB.prepare(
+          "UPDATE owner_codes SET state=? WHERE code=? "
+          + "AND first_update_id=? AND state='claimed'"
+        ).bind(q.done ? "done" : "queued", parsed.code,
+               row.first_update_id).run().catch(() => {});
+        row.state = q.done ? "done" : "queued";
+      } else if (now - (Number(row.ts) || 0) > OWNER_CODE_CLAIM_TTL) {
+        const del = await env.DB.prepare(
+          "DELETE FROM owner_codes WHERE code=? AND first_update_id=? "
+          + "AND state='claimed' AND ts=?"
+        ).bind(parsed.code, row.first_update_id, row.ts).run()
+          .catch(() => null);
+        if (del && del.meta && del.meta.changes) {
+          await bumpCounter(env, "owner_code_claim_expired")
+            .catch(() => {});
+          continue;
+        }
+        return { code: parsed.code, state: "pending",
+                 first_update_id: row.first_update_id,
+                 would_be: row.content_hash === hash
+                   ? "duplicate" : "conflict" };
+      } else {
+        if (opts.countPending !== false) {
+          await bumpCounter(env, "owner_code_pending").catch(() => {});
+        }
+        return { code: parsed.code, state: "pending",
+                 first_update_id: row.first_update_id,
+                 would_be: row.content_hash === hash
+                   ? "duplicate" : "conflict" };
+      }
+    }
+    const state = row.content_hash === hash ? "duplicate" : "conflict";
+    if (opts.countDuplicate !== false) {
+      await bumpCounter(env, "owner_code_" + state).catch(() => {});
+    }
+    return { code: parsed.code, state,
+             first_update_id: row.first_update_id };
+  }
+  return { code: parsed.code, state: "pending",
+           first_update_id: null, would_be: "duplicate" };
+}
+export async function markOwnerCodeQueued(env, claim, receipt) {
+  if (!ownerCodeEnabled(env)) return;
+  if (!claim || claim.state !== "first") return;
+  try {
+    await env.DB.prepare(
+      "UPDATE owner_codes SET state='queued', receipt_message_id=?, "
+      + "receipt_at=? WHERE code=? AND first_update_id=? "
+      + "AND state='claimed'"
+    ).bind(receipt && receipt.receipt_message_id
+             ? receipt.receipt_message_id : null,
+           receipt && receipt.receipt_at ? receipt.receipt_at : null,
+           claim.code, claim.first_update_id).run();
+  } catch (e) { /* registry row already durable; receipt is extra */ }
+}
+// Release codes whose work will never run (cancelled before ack,
+// payload expired, inbox dead-letter): a resend must queue again.
+// Done (acked) codes are never released here.
+export async function releaseOwnerCodes(env, updateIds, reason) {
+  if (!ownerCodeEnabled(env)) return 0;
+  const ids = [...new Set((updateIds || [])
+    .filter((i) => Number.isInteger(i)))].slice(0, 200);
+  if (!ids.length) return 0;
+  const marks = ids.map(() => "?").join(",");
+  const r = await env.DB.prepare(
+    "DELETE FROM owner_codes WHERE state IN ('claimed','queued') "
+    + `AND first_update_id IN (${marks})`
+  ).bind(...ids).run().catch(() => null);
+  const n = (r && r.meta && r.meta.changes) || 0;
+  if (n) {
+    await bumpCounter(env, "owner_code_released_" + reason, n)
+      .catch(() => {});
+  }
+  return n;
+}
+export async function rollbackOwnerCode(env, upd) {
+  // Both durable receipts failed for a first claim: release the code
+  // so the owner's resend is not blocked as a duplicate. Only a
+  // still-claimed row rolls back; a queued row is real work.
+  // Best-effort (D1 may be the thing that is down); counted either way.
+  if (!ownerCodeEnabled(env)) return false;
+  const parsed = ownerCodeOf(upd && upd.message);
+  if (!parsed) return false;
+  try {
+    const r = await env.DB.prepare(
+      "DELETE FROM owner_codes WHERE code=? AND first_update_id=? "
+      + "AND state='claimed'"
+    ).bind(parsed.code, upd.update_id).run();
+    if (r.meta && r.meta.changes) {
+      await bumpCounter(env, "owner_code_rolled_back").catch(() => {});
+      return true;
+    }
+  } catch (e) { /* counted below */ }
+  await bumpCounter(env, "owner_code_rollback_failed").catch(() => {});
+  return false;
+}
+export async function sendOwnerCodeNotice(env, upd, claim, now, opts = {}) {
+  const chatId = upd.message.chat.id;
+  const text = claim.state === "duplicate"
+    ? `✅ کد ${claim.code} قبلاً ثبت شده؛ این تکرار دوباره صف/اجرا نمی‌شود.`
+    : claim.state === "pending"
+      ? `⏳ کد ${claim.code} در حال ثبت است؛ این پیام نگه داشته شد `
+        + "تا نتیجهٔ ثبت اول قطعی شود و بعد خبرش می‌رسد."
+      : `⚠️ کد ${claim.code} قبلاً با متن دیگری ثبت شده؛ این پیام صف نشد. `
+        + "اگر کار تازه‌ای است با کد تازه بفرست.";
+  if (opts.suppressVisible) {
+    return recordVisibleReceipt(env, {
+      update_id: upd.update_id, chat_id: chatId,
+      kind: "owner_code_" + claim.state, state: "synthetic_suppressed",
+      receipt_message_id: null, receipt_at: now });
+  }
+  const sent = await bale(env, "sendMessage", { chat_id: chatId, text })
+    .catch(() => null);
+  const mid = sent && sent.ok && sent.result
+    && Number.isInteger(sent.result.message_id)
+    ? sent.result.message_id : null;
+  return recordVisibleReceipt(env, {
+    update_id: upd.update_id, chat_id: chatId,
+    kind: "owner_code_" + claim.state,
+    state: mid ? "notice_sent" : "failed",
+    receipt_message_id: mid, receipt_at: now });
+}
+
+// -------------------------------------- gap-triggered getUpdates recovery
+// Gate: GAP_RECOVERY_ENABLED env (own gate, separate from the
+// staging capability) AND the D1 runtime switch staging_gap_recovery
+// ="1" must both be on; default off everywhere, live binds the env
+// gate to "0" so the meta switch alone can never enable it there.
+// pending_update_count plays no part in triggering this.
+//
+// All gap state lives in ONE meta row (gap_state JSON: last_seen,
+// pending range + accounted ranges, cursor, lease owner/until/
+// generation, last_result) and every mutation is a compare-and-swap
+// on the exact previous value, retried on contention. Concurrent
+// webhook detections, last_seen advances, lease acquisition,
+// cursor/accounted updates and gap closing therefore cannot lose
+// or double-count each other's writes, and a stale lease holder's
+// writes simply fail their CAS instead of overwriting a newer run.
+export async function gapRecoveryEnabled(env) {
+  if (!gapRecoveryGate(env)) return false;
+  return (await getMeta(env, "staging_gap_recovery").catch(() => null))
+    === "1";
+}
+function emptyGapState() {
+  return { v: 1, last_seen: 0, pending: null, cursor: null,
+           lease_owner: null, lease_until: 0, lease_gen: 0,
+           last_result: null };
+}
+function accountedCount(ranges) {
+  return (ranges || []).reduce((n, r) => n + (r[1] - r[0] + 1), 0);
+}
+function addAccounted(ranges, id) {
+  const out = [];
+  let s = id, e = id, placed = false;
+  for (const [a, b] of ranges || []) {
+    if (b < s - 1) out.push([a, b]);
+    else if (a > e + 1) {
+      if (!placed) { out.push([s, e]); placed = true; }
+      out.push([a, b]);
+    } else { s = Math.min(s, a); e = Math.max(e, b); }
+  }
+  if (!placed) out.push([s, e]);
+  return out;
+}
+function isAccounted(ranges, id) {
+  return (ranges || []).some(([a, b]) => id >= a && id <= b);
+}
+function smallestUnaccounted(gap) {
+  let cur = gap.start;
+  for (const [a, b] of gap.accounted || []) {
+    if (b < cur) continue;
+    if (a > cur) break;
+    cur = Math.max(cur, b + 1);
+  }
+  return cur;
+}
+async function readGapStateRaw(env) {
+  // Direct prepare (no error swallowing): a D1 failure here must
+  // surface so callers do not advance last_seen past an undetected
+  // gap.
+  const r = await env.DB.prepare(
+    "SELECT v FROM meta WHERE k='gap_state'").first();
+  if (r && r.v) {
+    try {
+      const st = JSON.parse(r.v);
+      if (st && typeof st === "object") {
+        return { raw: r.v, state: { ...emptyGapState(), ...st } };
+      }
+    } catch (e) { /* fall through to legacy seed */ }
+  }
+  // One-time migration from the legacy split keys.
+  const legacy = emptyGapState();
+  const ls = Number(await getMeta(env, "gap_last_seen")) || 0;
+  if (ls) legacy.last_seen = ls;
+  const pendRaw = await getMeta(env, "gap_pending");
+  if (pendRaw) {
+    try {
+      const g = JSON.parse(pendRaw);
+      if (Number.isInteger(g.start) && Number.isInteger(g.end)
+          && g.end >= g.start) {
+        legacy.pending = { start: g.start, end: g.end,
+          attempts: g.attempts || 0, next_try: g.next_try || 0,
+          created: g.created || 0, accounted: [] };
+        legacy.cursor = Number(await getMeta(env, "gap_cursor"))
+          || g.start;
+      }
+    } catch (e) { /* malformed legacy pending: drop, counters keep */ }
+  }
+  legacy.last_result = await getMeta(env, "gap_last_result");
+  return { raw: null, state: legacy };
+}
+// CAS mutation loop. mutator(state) returns
+// {changed, result, counters:[[name,by],...]}; counters bump only
+// after the CAS lands, so contention retries never double-count.
+async function casGapState(env, mutator) {
+  for (let i = 0; i < 16; i++) {
+    const { raw, state } = await readGapStateRaw(env);
+    const out = mutator(state) || {};
+    if (!out.changed) return out.result;
+    const next = JSON.stringify(state);
+    let res;
+    if (raw === null) {
+      res = await env.DB.prepare(
+        "INSERT OR IGNORE INTO meta(k,v) VALUES('gap_state',?)"
+      ).bind(next).run();
+    } else {
+      res = await env.DB.prepare(
+        "UPDATE meta SET v=? WHERE k='gap_state' AND v=?"
+      ).bind(next, raw).run();
+    }
+    if (res.meta && res.meta.changes) {
+      for (const [name, by] of out.counters || []) {
+        await bumpCounter(env, name, by).catch(() => {});
+      }
+      return out.result;
+    }
+    // Lost the race: re-read and re-apply against fresh state.
+  }
+  throw new Error("gap-state-cas-contention");
+}
+export async function gapRecoveryHealth(env) {
+  try {
+    const enabled = await gapRecoveryEnabled(env);
+    const { state } = await readGapStateRaw(env);
+    const gap = state.pending;
+    let ownerCodes = null, receipts = null;
+    try {
+      const r = await env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM owner_codes").first();
+      ownerCodes = r ? Number(r.c) || 0 : null;
+      const rows = await env.DB.prepare(
+        "SELECT state,COUNT(*) AS c FROM visible_receipts GROUP BY state"
+      ).all();
+      receipts = {};
+      for (const row of (rows && rows.results) || []) {
+        receipts[row.state] = Number(row.c) || 0;
+      }
+    } catch (e) { /* tables may not exist before first ensureSchema */ }
+    return { enabled,
+             gates: { gap_recovery: gapRecoveryGate(env),
+                      owner_code: ownerCodeEnabled(env),
+                      visible_receipts: visibleReceiptsEnabled(env),
+                      staging_capability: stagingProbeEnabled(env) },
+             last_seen_update_id: state.last_seen || null,
+             cursor_update_id: gap ? smallestUnaccounted(gap) : null,
+             pending_gap: gap ? { start: gap.start, end: gap.end,
+               size: gap.end - gap.start + 1,
+               accounted: accountedCount(gap.accounted),
+               unaccounted: (gap.end - gap.start + 1)
+                 - accountedCount(gap.accounted),
+               attempts: gap.attempts || 0,
+               next_try: gap.next_try || 0 } : null,
+             lease_generation: state.lease_gen || 0,
+             lease_until: state.lease_until || 0,
+             last_result: state.last_result || null,
+             owner_codes: ownerCodes, visible_receipts: receipts };
+  } catch (e) { return { enabled: false }; }
+}
+// Detect a gap for an incoming webhook/synthetic update and durably
+// store the pending range BEFORE last_seen advances past it, so a
+// crash or a failed recovery run cannot lose the gap itself.
+// Returns the gap {start,end} or null. Baseline: first ever update
+// seeds from the highest durably handled id (or itself), no gap.
+// Throws on D1 failure: the caller must then NOT advance last_seen,
+// so the next update re-detects the (possibly wider) gap.
+export async function detectGap(env, upd, opts = {}) {
+  if (opts.source === "getupdates") return null;
+  if (!(await gapRecoveryEnabled(env))) return null;
+  const uid = upd.update_id;
+  const seed = (await lastHandledUpdateId(env).catch(() => null)) || 0;
+  return casGapState(env, (state) => {
+    let lastSeen = state.last_seen || 0;
+    if (lastSeen > uid + 100000) {
+      // Implausible last_seen (e.g. seeded from synthetic test rows
+      // with epoch-like update_ids in the queue): it would disable
+      // gap detection for every real update forever. Self-heal to
+      // just before this update; no gap is inferred from it.
+      state.last_seen = Math.max(0, uid - 1);
+      state.pending = null;
+      state.cursor = null;
+      return { changed: true, result: null };
+    }
+    if (!lastSeen && seed) {
+      // Baseline seed only; no gap is inferred from history. Cap
+      // the seed at uid-1: a handled-id maximum above the current
+      // update (synthetic rows) must not poison last_seen.
+      state.last_seen = Math.min(seed, Math.max(0, uid - 1));
+      lastSeen = state.last_seen;
+      if (uid <= lastSeen + 1) return { changed: true, result: null };
+    }
+    if (!lastSeen || uid <= lastSeen + 1) {
+      return { changed: false, result: null };
+    }
+    const existing = state.pending;
+    const start = existing
+      ? Math.min(existing.start, lastSeen + 1) : lastSeen + 1;
+    const end = existing
+      ? Math.max(existing.end, uid - 1) : uid - 1;
+    const oldSize = existing ? existing.end - existing.start + 1 : 0;
+    const added = Math.max(0, (end - start + 1) - oldSize);
+    const extended = !!existing && added > 0;
+    state.pending = {
+      start, end,
+      // A wider gap is new evidence: fresh attempt budget and an
+      // immediate next try, accounted ids preserved.
+      attempts: extended ? 0 : (existing ? existing.attempts || 0 : 0),
+      next_try: extended ? 0 : (existing ? existing.next_try || 0 : 0),
+      created: existing && existing.created
+        ? existing.created : nowSec(),
+      accounted: existing ? (existing.accounted || [])
+        .filter(([a, b]) => b >= start && a <= end)
+        .map(([a, b]) => [Math.max(a, start), Math.min(b, end)]) : [],
+    };
+    state.cursor = smallestUnaccounted(state.pending);
+    const counters = [];
+    if (!existing || extended) {
+      counters.push(["gap_detected", 1]);
+      if (added) counters.push(["gap_missing_ids", added]);
+    }
+    return { changed: true, counters,
+             result: { start, end } };
+  });
+}
+export async function advanceLastSeen(env, uid) {
+  if (!Number.isInteger(uid)) return;
+  if (!(await gapRecoveryEnabled(env))) return;
+  await casGapState(env, (state) => {
+    if (uid <= (state.last_seen || 0)) {
+      return { changed: false, result: null };
+    }
+    state.last_seen = uid;
+    return { changed: true, result: null };
+  });
+}
+// Bounded recovery from the pending gap. The cursor is the smallest
+// UNACCOUNTED id and never jumps a missing id: a noncontiguous
+// getUpdates batch receipts the ids that are present (accounted
+// ranges in gap state), leaves the cursor on the missing id, and
+// counts as a failed attempt; after GAP_RECOVERY_MAX_ATTEMPTS such
+// runs the gap closes with exactly the unaccounted ids counted
+// unrecovered (recovered + duplicates + unrecovered = gap size).
+// Updates beyond the gap end are never receipted by recovery and
+// never close the gap. Dedupe by update_id makes replay safe.
+// Ids in the gap range that are already durably handled (queued or
+// local-command) — e.g. a concurrent webhook update that a gap
+// extension swept into the range. They are accounted without a
+// getUpdates round-trip, so they can never be counted unrecovered
+// after Bale confirms them away.
+async function handledIdsInRange(env, start, end) {
+  try {
+    const r = await env.DB.prepare(
+      "SELECT update_id FROM queue WHERE update_id>=? AND update_id<=? "
+      + "UNION SELECT update_id FROM local_commands "
+      + "WHERE update_id>=? AND update_id<=?"
+    ).bind(start, end, start, end).all();
+    return ((r && r.results) || []).map((x) => x.update_id)
+      .filter((i) => Number.isInteger(i));
+  } catch (e) { return []; }
+}
+export async function recoverGap(env, opts = {}) {
+  const now = opts.now || nowSec();
+  if (!(await gapRecoveryEnabled(env))) return { result: "disabled" };
+  const owner = "gap-" + now + "-"
+    + Math.random().toString(36).slice(2, 10);
+  // Atomic lease acquisition via CAS. force overrides the retry
+  // cooldown only, never a live lease: two recovery runs can never
+  // hold the gap at once, and the generation identifies the holder
+  // for every later write.
+  const acquired = await casGapState(env, (state) => {
+    const gap = state.pending;
+    if (!gap) return { changed: false, result: { result: "no-gap" } };
+    if (!opts.force && gap.next_try && gap.next_try > now) {
+      return { changed: false, result: { result: "cooldown",
+        next_try: gap.next_try, start: gap.start, end: gap.end } };
+    }
+    if ((state.lease_until || 0) > now) {
+      return { changed: false, result: { result: "busy",
+        start: gap.start, end: gap.end,
+        lease_generation: state.lease_gen || 0 } };
+    }
+    state.lease_owner = owner;
+    state.lease_until = now + GAP_LEASE_SECS;
+    state.lease_gen = (state.lease_gen || 0) + 1;
+    return { changed: true,
+             result: { result: "acquired", gen: state.lease_gen,
+                       gap: JSON.parse(JSON.stringify(gap)) } };
+  });
+  if (acquired.result !== "acquired") return acquired;
+  const gen = acquired.gen;
+  let gap = acquired.gap;
+  const preHandled = await handledIdsInRange(env, gap.start, gap.end);
+  const freshHandled = preHandled.filter(
+    (id) => !isAccounted(gap.accounted, id));
+  if (freshHandled.length) {
+    await casGapState(env, (state) => {
+      if (state.lease_owner !== owner || state.lease_gen !== gen
+          || !state.pending) {
+        return { changed: false, result: null };
+      }
+      for (const id of freshHandled) {
+        state.pending.accounted = addAccounted(
+          state.pending.accounted, id);
+      }
+      state.cursor = smallestUnaccounted(state.pending);
+      return { changed: true, result: null,
+               counters: [["gap_duplicate_updates",
+                           freshHandled.length],
+                          // Swept into the range but never missing:
+                          // keep gap_missing_ids exact.
+                          ["gap_missing_ids", -freshHandled.length]] };
+    }).catch(() => {});
+    for (const id of freshHandled) {
+      gap.accounted = addAccounted(gap.accounted, id);
+    }
+  }
+  let recovered = 0, duplicates = 0, ignored = 0, newAccounted = 0;
+  let batches = 0, calls = 0, failure = null, leaseLost = false;
+  let fetchOffset = null; // skips accounted spans; cursor stays put
+  const leaseMine = (state) => state.lease_owner === owner
+    && state.lease_gen === gen;
+  while (batches < GAP_RECOVERY_MAX_BATCHES
+         && newAccounted < GAP_RECOVERY_MAX_UPDATES) {
+    const cursor = smallestUnaccounted(gap);
+    if (cursor > gap.end) break;
+    const offset = fetchOffset === null ? cursor
+      : Math.max(cursor, fetchOffset);
+    if (offset > gap.end) { failure = "noncontiguous"; break; }
+    batches++;
+    const limit = Math.min(GAP_RECOVERY_BATCH, gap.end - offset + 1);
+    calls++;
+    await bumpCounter(env, "gap_getupdates_calls").catch(() => {});
+    const out = await bale(env, "getUpdates",
+                           { offset, limit, timeout: 0 });
+    if (!out || out.ok !== true || !Array.isArray(out.result)) {
+      failure = "getupdates-error";
+      await bumpCounter(env, "gap_getupdates_errors").catch(() => {});
+      break;
+    }
+    if (!out.result.length) { failure = "empty"; break; }
+    const batch = [...out.result]
+      .filter((u) => u && Number.isInteger(u.update_id))
+      .sort((a, b) => a.update_id - b.update_id);
+    let progressed = false, sawBeyond = false, sawMissing = false;
+    const seenInBatch = new Set();
+    for (const upd of batch) {
+      const id = upd.update_id;
+      if (seenInBatch.has(id)) { duplicates++; continue; }
+      seenInBatch.add(id);
+      if (id > gap.end) { sawBeyond = true; continue; }
+      if (id < gap.start || isAccounted(gap.accounted, id)) {
+        duplicates++; continue;
+      }
+      if (id > smallestUnaccounted(gap)) sawMissing = true;
+      let r;
+      try {
+        r = await durableWebhook(env, upd, {
+          rawPayload: JSON.stringify(upd), source: "getupdates",
+          smtp: opts.smtp, suppressVisible: opts.suppressVisible });
+      } catch (e) {
+        failure = "receipt-failed"; // cursor stays on this id
+        await bumpCounter(env, "gap_receipt_failed").catch(() => {});
+        break;
+      }
+      const isDup = !!(r && r.duplicate);
+      const isIgnored = !!(r && r.ignored);
+      // Persist accounted only under our lease generation; if the
+      // lease was lost (expired + taken) or the gap was extended,
+      // merge into fresh state instead of overwriting it. If the
+      // lease is no longer ours at all, stop: the new holder
+      // replays this id through dedupe.
+      let merged = null;
+      try {
+        merged = await casGapState(env, (state) => {
+          if (!leaseMine(state)) {
+            return { changed: false, result: "lease-lost" };
+          }
+          if (!state.pending) {
+            return { changed: false, result: "gap-gone" };
+          }
+          state.pending.accounted = addAccounted(
+            state.pending.accounted, id);
+          state.cursor = smallestUnaccounted(state.pending);
+          state.lease_until = nowSec() + GAP_LEASE_SECS; // renew
+          return { changed: true, result: "accounted",
+                   counters: isIgnored ? []
+                     : isDup ? [["gap_duplicate_updates", 1]]
+                             : [["gap_recovered_updates", 1]] };
+        });
+      } catch (e) { merged = "lease-lost"; }
+      if (merged !== "accounted") { leaseLost = true; break; }
+      gap.accounted = addAccounted(gap.accounted, id);
+      // Adopt any extension that landed while we worked.
+      const fresh = await readGapStateRaw(env).catch(() => null);
+      if (fresh && fresh.state.pending
+          && fresh.state.pending.end > gap.end) {
+        gap = fresh.state.pending;
+      }
+      progressed = true;
+      newAccounted++;
+      if (isIgnored) ignored++;
+      else if (isDup) duplicates++;
+      else recovered++;
+      if (newAccounted >= GAP_RECOVERY_MAX_UPDATES) break;
+    }
+    if (leaseLost || failure) break;
+    if (!progressed && duplicates > 0 && batch.length) {
+      // Batch was entirely already-accounted ids (missing cursor +
+      // large accounted span): fetch past the span next batch so
+      // unaccounted ids beyond it stay reachable. Cursor itself
+      // never moves.
+      const maxId = batch[batch.length - 1].update_id;
+      if (maxId < gap.end && batches < GAP_RECOVERY_MAX_BATCHES) {
+        fetchOffset = maxId + 1;
+        continue;
+      }
+    }
+    if (smallestUnaccounted(gap) <= gap.end
+        && (sawMissing || sawBeyond || !progressed)) {
+      failure = sawBeyond && !progressed && !sawMissing
+        ? "beyond-gap-only" : "noncontiguous";
+      break;
+    }
+    if (!progressed) { failure = "no-progress"; break; }
+    fetchOffset = null;
+  }
+  if (!failure && !leaseLost
+      && smallestUnaccounted(gap) <= gap.end) {
+    failure = "bounded"; // caps hit with progress: retry, no attempt
+  }
+  const cursor = smallestUnaccounted(gap);
+  const base = { start: gap.start, end: gap.end, cursor,
+                 recovered, duplicates, ignored, batches, calls,
+                 lease_generation: gen };
+  if (leaseLost) {
+    await bumpCounter(env, "gap_lease_lost").catch(() => {});
+    return { result: "lease-lost", ...base, failure };
+  }
+  // Final transition, CAS + lease-generation checked. If detection
+  // extended the gap meanwhile, the extended pending survives with
+  // accounted ranges intact and no complete/unrecovered counting.
+  let alertMissing = 0;
+  const final = await casGapState(env, (state) => {
+    if (!leaseMine(state)) {
+      return { changed: false, result: { result: "lease-lost" } };
+    }
+    state.lease_until = 0;
+    const pend = state.pending;
+    if (!pend) {
+      state.last_result = `complete:${recovered}:${duplicates}:0`;
+      return { changed: true,
+               result: { result: "complete", unrecovered: 0 } };
+    }
+    const size = pend.end - pend.start + 1;
+    const accounted = accountedCount(pend.accounted);
+    const unaccounted = size - accounted;
+    state.cursor = smallestUnaccounted(pend);
+    if (unaccounted <= 0) {
+      state.pending = null;
+      state.cursor = pend.end + 1;
+      state.last_result = `complete:${accounted}:${duplicates}:0`;
+      return { changed: true,
+               counters: [["gap_recovery_complete", 1]],
+               result: { result: "complete", unrecovered: 0,
+                         start: pend.start, end: pend.end,
+                         cursor: pend.end + 1 } };
+    }
+    const progressed = newAccounted > 0;
+    if (pend.start !== gap.start || pend.end !== gap.end) {
+      // Extended while recovering: keep the wider pending gap with
+      // its fresh attempt budget; this run neither completes nor
+      // burns an attempt against ids it never tried.
+      pend.next_try = Math.min(pend.next_try || now, now);
+      state.last_result = `retry-extended:${unaccounted}`;
+      return { changed: true,
+               counters: [["gap_recovery_retry", 1]],
+               result: { result: "retry", attempts: pend.attempts || 0,
+                         failure: "extended", next_try: pend.next_try,
+                         start: pend.start, end: pend.end,
+                         cursor: state.cursor, unaccounted } };
+    }
+    if (progressed && failure !== "receipt-failed"
+        && failure !== "getupdates-error") {
+      pend.next_try = now + 60;
+      state.last_result = `retry-progress:${unaccounted}`;
+      return { changed: true,
+               counters: [["gap_recovery_retry", 1]],
+               result: { result: "retry", attempts: pend.attempts || 0,
+                         failure, next_try: pend.next_try,
+                         start: pend.start, end: pend.end,
+                         cursor: state.cursor, unaccounted } };
+    }
+    const attempts = (pend.attempts || 0) + 1;
+    pend.attempts = attempts;
+    if (attempts >= GAP_RECOVERY_MAX_ATTEMPTS) {
+      state.pending = null;
+      state.last_result = `unrecovered:${unaccounted}:${failure}`;
+      alertMissing = unaccounted;
+      return { changed: true,
+               counters: [["gap_recovery_unrecovered", 1],
+                          ["gap_unrecovered_ids", unaccounted]],
+               result: { result: "unrecovered", attempts, failure,
+                         unrecovered: unaccounted,
+                         start: pend.start, end: pend.end,
+                         cursor: state.cursor } };
+    }
+    pend.next_try = now + GAP_RECOVERY_BACKOFF[
+      Math.min(attempts - 1, GAP_RECOVERY_BACKOFF.length - 1)];
+    state.last_result = `retry:${attempts}:${failure}`;
+    return { changed: true,
+             counters: [["gap_recovery_retry", 1]],
+             result: { result: "retry", attempts, failure,
+                       next_try: pend.next_try,
+                       start: pend.start, end: pend.end,
+                       cursor: state.cursor, unaccounted } };
+  }).catch(() => ({ result: "lease-lost" }));
+  if (final.result === "unrecovered" && alertMissing
+      && !opts.suppressVisible) {
+    await alertOwner(env,
+      `⚠️ شکاف ${alertMissing} آپدیت در پل بازیابی نشد؛ اگر پیامی رسید `
+      + "قابل مشاهده نگرفته، دوباره بفرست (برای کار اثرگذار با کد).")
+      .catch(() => {});
+  }
+  return { ...base, ...final };
 }
 
 // ------------------------------------------------- durable inbox fallback
@@ -950,30 +2073,97 @@ export async function durableWebhook(env, upd, opts = {}) {
     const hash = await sha256Hex(raw);
     const out = await inboxReceipt(env, { key: "h:" + hash,
       update_id: null, hash, payload: raw, state: "quarantine" });
-    return { ok: true, quarantined: true, duplicate: !!out.duplicate };
+    // No integer update_id exists to key a visible_receipts row on;
+    // the quarantine tombstone + counter are the explicit record.
+    await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
+    await bumpCounter(env, "quarantine_no_update_id").catch(() => {});
+    return { ok: true, quarantined: true, duplicate: !!out.duplicate,
+             receipt: { kind: "quarantine", state: "quarantined",
+                        receipt_message_id: null, receipt_at: null } };
   }
+  // Gap detection first (durable pending range), recovery only after
+  // this update itself has a durable receipt + visible bubble, so a
+  // slow getUpdates never delays the current message's receipt. If
+  // detection itself fails, last_seen must NOT advance past the
+  // undetected gap: the next update re-detects it (wider), and
+  // recovery dedupes this already-receipted update.
+  let gap = null, gapDetectFailed = false;
   try {
-    return await handleWebhookUpdate(env, upd, opts);
+    gap = await detectGap(env, upd, opts);
+  } catch (e) {
+    gapDetectFailed = true;
+    await bumpCounter(env, "gap_detect_failed").catch(() => {});
+  }
+  const finish = async (result) => {
+    let advanceFailed = false;
+    if (!gapDetectFailed) {
+      try {
+        await advanceLastSeen(env, upd.update_id);
+      } catch (e) {
+        advanceFailed = true;
+        await bumpCounter(env, "gap_last_seen_advance_failed")
+          .catch(() => {});
+      }
+    }
+    const flags = { ...(gapDetectFailed
+                        ? { gap_detect_failed: true } : {}),
+                    ...(advanceFailed
+                        ? { gap_last_seen_advance_failed: true } : {}) };
+    if (!gap) return { ...result, ...flags };
+    const run = recoverGap(env, { smtp: opts.smtp,
+      suppressVisible: opts.suppressVisible }).catch(() => null);
+    if (opts.ctx && opts.ctx.waitUntil) {
+      opts.ctx.waitUntil(run);
+      return { ...result, ...flags,
+               gap: { start: gap.start, end: gap.end },
+               gap_recovery: "scheduled" };
+    }
+    const rec = await run;
+    return { ...result, ...flags,
+             gap: { start: gap.start, end: gap.end },
+             gap_recovery: rec ? rec.result : "error",
+             gap_recovered: rec ? rec.recovered || 0 : 0 };
+  };
+  try {
+    return await finish(await handleWebhookUpdate(env, upd, opts));
   } catch (e) {
     const raw = opts.rawPayload || JSON.stringify(upd);
     const hash = await sha256Hex(raw);
-    const uid = upd && Number.isInteger(upd.update_id)
-      ? upd.update_id : null;
+    const uid = upd.update_id;
     try {
       const out = await inboxReceipt(env, {
-        key: uid !== null ? "u:" + uid : "h:" + hash,
-        update_id: uid, hash, payload: raw,
-        state: uid !== null ? "inbox" : "quarantine" });
+        key: "u:" + uid, update_id: uid, hash, payload: raw,
+        state: "inbox" });
       await bumpCounter(env, "inbox_fallback_received").catch(() => {});
       await bumpCounter(env, "preinsert_error_primary").catch(() => {});
-      return { ok: true, queued: true, fallback_inbox: true,
-               duplicate: !!out.duplicate, pending: null, wake: "none" };
+      // Explicit visible-receipt fallback ROW now (best-effort: D1
+      // may be the failing layer, in which case the mover records
+      // the row when it lands the update); no bubble yet, the mover
+      // claims+sends it and replaces this row with sent/failed.
+      await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
+      const actorMsg = upd.message || upd.edited_message
+        || (upd.callback_query && upd.callback_query.message) || null;
+      const receipt = await recordVisibleReceipt(env, {
+        update_id: uid,
+        chat_id: actorMsg && actorMsg.chat ? actorMsg.chat.id : null,
+        kind: "inbox_fallback", state: "fallback_inbox",
+        receipt_message_id: null, receipt_at: nowSec() })
+        .catch(() => ({ kind: "inbox_fallback",
+                        state: "fallback_inbox",
+                        receipt_message_id: null, receipt_at: null,
+                        recorded: false }));
+      return await finish({ ok: true, queued: true, fallback_inbox: true,
+               duplicate: !!out.duplicate, pending: null, wake: "none",
+               receipt });
     } catch (e2) {
       await bumpCounter(env, "receipt_both_failed").catch(() => {});
-      await alertOwner(env,
-        "⚠️ رسید پیام در هر دو مسیر پل شکست خورد؛ یک پیام ممکن است "
-        + "گم شده باشد. زمان: " + new Date().toISOString()
-        + " hash: " + hash.slice(0, 12)).catch(() => {});
+      await rollbackOwnerCode(env, upd).catch(() => {});
+      if (!opts.suppressVisible) {
+        await alertOwner(env,
+          "⚠️ رسید پیام در هر دو مسیر پل شکست خورد؛ یک پیام ممکن است "
+          + "گم شده باشد. زمان: " + new Date().toISOString()
+          + " hash: " + hash.slice(0, 12)).catch(() => {});
+      }
       throw e2;
     }
   }
@@ -984,7 +2174,9 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   const now = nowSec();
   if (!upd || !Number.isInteger(upd.update_id)) {
     await bumpCounter(env, "webhook_rejected_bad_update");
-    return { ok: true, ignored: "bad-update" };
+    return { ok: true, ignored: "bad-update",
+             receipt: { kind: "ignored", state: "bad_update",
+                        receipt_message_id: null, receipt_at: null } };
   }
   const msg = upd.message || upd.edited_message || null;
   const cq = upd.callback_query || null;
@@ -994,9 +2186,19 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
     ? { from: actor, chat: actorMsg.chat } : null;
   if (!gateMsg || !isPrivateOwner(gateMsg, env)) {
     await bumpCounter(env, "webhook_rejected_not_owner");
-    return { ok: true, ignored: "not-owner-private" };
+    // Explicit receipt row, no visible send to a non-owner.
+    const receipt = await recordVisibleReceipt(env, {
+      update_id: upd.update_id,
+      chat_id: actorMsg && actorMsg.chat ? actorMsg.chat.id : null,
+      kind: "ignored", state: "ignored_not_owner",
+      receipt_message_id: null, receipt_at: now }).catch(() => null);
+    return { ok: true, ignored: "not-owner-private", receipt };
   }
-  await setMeta(env, "last_webhook_at", now).catch(() => {});
+  if (!opts.source || opts.source === "webhook") {
+    await setMeta(env, "last_webhook_at", now).catch(() => {});
+  }
+  const receiptKind = (base) => opts.source === "getupdates"
+    ? "recovered_" + base : base;
   // Relay mode + daemon awake: local commands and the glass cancel
   // queue to the daemon like everything else (it answers them
   // locally, richer than the worker can). Relay + asleep, and direct
@@ -1014,9 +2216,17 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
         "INSERT OR IGNORE INTO local_commands(update_id,ts) VALUES(?,?)"
       ).bind(upd.update_id, now).run();
       if (!(ins.meta && ins.meta.changes)) {
-        return { ok: true, local_command: cmd, duplicate: true };
+        const receipt = await recordVisibleReceipt(env, {
+          update_id: upd.update_id, chat_id: upd.message.chat.id,
+          kind: receiptKind("local_command"),
+          state: "duplicate_no_second",
+          receipt_message_id: null, receipt_at: now });
+        return { ok: true, local_command: cmd, duplicate: true,
+                 receipt };
       }
-      const answered = await handleLocalCommand(env, upd.message, cmd, now);
+      const answered = await handleLocalCommand(
+        env, upd.message, cmd, now,
+        { suppressVisible: opts.suppressVisible });
       if (!answered) {
         // Keep the durable receipt: cron retries the answer from the
         // stored payload; Bale redelivery is not a recovery path.
@@ -1024,10 +2234,20 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
           "UPDATE local_commands SET state='answer_failed', payload=?, "
           + "attempts=COALESCE(attempts,0)+1 WHERE update_id=?"
         ).bind(JSON.stringify(upd), upd.update_id).run().catch(() => {});
+        const receipt = await recordVisibleReceipt(env, {
+          update_id: upd.update_id, chat_id: upd.message.chat.id,
+          kind: receiptKind("local_command"), state: "failed",
+          receipt_message_id: null, receipt_at: now });
         return { ok: true, local_command: cmd, queued: false,
-                 wake: "none", send_failed: true };
+                 wake: "none", send_failed: true, receipt };
       }
-      return { ok: true, local_command: cmd, queued: false, wake: "none" };
+      const receipt = await recordVisibleReceipt(env, {
+        update_id: upd.update_id, chat_id: upd.message.chat.id,
+        kind: receiptKind("local_command"),
+        state: answered.suppressed ? "synthetic_suppressed" : "answered",
+        receipt_message_id: answered.message_id, receipt_at: now });
+      return { ok: true, local_command: cmd, queued: false,
+               wake: "none", receipt };
     }
   }
   if (cq && cq.data === "__cancel__" && queueToDaemon) {
@@ -1038,8 +2258,12 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
       "INSERT OR IGNORE INTO local_commands(update_id,ts) VALUES(?,?)"
     ).bind(upd.update_id, now).run();
     if (!(cins.meta && cins.meta.changes)) {
+      const receipt = await recordVisibleReceipt(env, {
+        update_id: upd.update_id, chat_id: actorMsg.chat.id,
+        kind: receiptKind("cancel"), state: "duplicate_no_second",
+        receipt_message_id: null, receipt_at: now });
       return { ok: true, local_command: "__cancel__", duplicate: true,
-               queued: false, wake: "none", cancelled: 0 };
+               queued: false, wake: "none", cancelled: 0, receipt };
     }
     // Glass cancel under the status bubble: local, never queued.
     const chatId = actorMsg.chat.id;
@@ -1048,28 +2272,91 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
       "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? "
       + "AND message_id<? AND status_message_id IS NOT NULL"
     ).bind(chatId, before).all().catch(() => null);
+    const doomed = await env.DB.prepare(
+      "SELECT update_id FROM queue WHERE done=0 AND chat_id=? "
+      + "AND message_id<?"
+    ).bind(chatId, before).all().catch(() => null);
     const res = await env.DB.prepare(
       "UPDATE queue SET done=1, acked_at=?, payload=NULL WHERE done=0 AND chat_id=? "
       + "AND message_id<?"
     ).bind(now, chatId, before).run();
     const n = (res.meta && res.meta.changes) || 0;
+    await releaseOwnerCodes(env,
+      ((doomed && doomed.results) || []).map((r) => r.update_id),
+      "cancel").catch(() => {});
     for (const r of (bubbles && bubbles.results) || []) {
       await deleteStatusBubble(env, chatId, r.status_message_id, now);
     }
     await deleteStatusBubble(env, chatId, before, now);
-    await bale(env, "answerCallbackQuery", {
-      callback_query_id: cq.id,
-      text: n ? "🛑 لغو شد." : "صف خالیه." }).catch(() => {});
-    if (n) {
-      await bale(env, "sendMessage",
-        { chat_id: chatId, text: "🛑 درخواست در صف ابری لغو شد." })
-        .catch(() => {});
+    let cancelReceiptId = null, cancelAcked = false;
+    if (!opts.suppressVisible) {
+      const ack = await bale(env, "answerCallbackQuery", {
+        callback_query_id: cq.id,
+        text: n ? "🛑 لغو شد." : "صف خالیه." }).catch(() => null);
+      cancelAcked = !!(ack && ack.ok);
+      if (n) {
+        const sent = await bale(env, "sendMessage",
+          { chat_id: chatId, text: "🛑 درخواست در صف ابری لغو شد." })
+          .catch(() => null);
+        cancelReceiptId = sent && sent.ok && sent.result
+          && Number.isInteger(sent.result.message_id)
+          ? sent.result.message_id : null;
+      }
     }
     await deleteMeta(env, "wake_backoff_state").catch(() => {});
+    const receipt = await recordVisibleReceipt(env, {
+      update_id: upd.update_id, chat_id: chatId,
+      kind: receiptKind("cancel"),
+      state: opts.suppressVisible ? "synthetic_suppressed"
+        : cancelReceiptId ? "notice_sent"
+        : cancelAcked ? "callback_answered" : "failed",
+      receipt_message_id: cancelReceiptId, receipt_at: now });
     return { ok: true, local_command: "__cancel__", queued: false,
-             wake: "none", cancelled: n };
+             wake: "none", cancelled: n, receipt };
   }
-  if (cq && !queueToDaemon) {
+  // Owner code registry (gated): first claim queues; duplicate/
+  // conflict against a durably queued first get an explicit notice
+  // and never queue a second effect; a repeat arriving while the
+  // first claim is still in flight is held as code_pending for cron
+  // resolution, never suppressed on an unfinished claim. Local
+  // commands above are exempt; uncoded and edited messages are
+  // untouched (an edit is not a resend).
+  let ownerClaim = null;
+  if (upd.message && !queuedLocalCommand && ownerCodeEnabled(env)
+      && ownerCodeOf(upd.message)) {
+    ownerClaim = await claimOwnerCode(env, upd, now);
+    if (ownerClaim && ownerClaim.state !== "first") {
+      const heldState = ownerClaim.state === "pending"
+        ? "code_pending" : null;
+      const dins = await env.DB.prepare(
+        "INSERT OR IGNORE INTO local_commands(update_id,ts,state,payload) "
+        + "VALUES(?,?,?,?)"
+      ).bind(upd.update_id, now, heldState,
+             heldState ? JSON.stringify(upd) : null).run();
+      if (!(dins.meta && dins.meta.changes)) {
+        const receipt = await recordVisibleReceipt(env, {
+          update_id: upd.update_id, chat_id: upd.message.chat.id,
+          kind: receiptKind("owner_code_" + ownerClaim.state),
+          state: "duplicate_no_second",
+          receipt_message_id: null, receipt_at: now });
+        return { ok: true, queued: false, duplicate: true,
+                 wake: "none", owner_code: ownerClaim, receipt };
+      }
+      const receipt = await sendOwnerCodeNotice(
+        env, upd, ownerClaim, now, opts);
+      if (receipt.state === "failed" && !heldState) {
+        await env.DB.prepare(
+          "UPDATE local_commands SET state='answer_failed', payload=?, "
+          + "attempts=COALESCE(attempts,0)+1 WHERE update_id=?"
+        ).bind(JSON.stringify(upd), upd.update_id).run().catch(() => {});
+      }
+      return { ok: true, queued: false,
+               duplicate: ownerClaim.state !== "pending",
+               held: ownerClaim.state === "pending",
+               wake: "none", owner_code: ownerClaim, receipt };
+    }
+  }
+  if (cq && !queueToDaemon && !opts.suppressVisible) {
     // Ack the tap immediately; the work itself queues + wakes. In
     // relay-awake the daemon acks (its toast text must win).
     await bale(env, "answerCallbackQuery",
@@ -1089,38 +2376,60 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   // Ack (HTTP 200) only after a durable receipt (this insert, or the
   // InboxHub fallback in durableWebhook). A 500 does NOT make Bale
   // redeliver (proven in staging); it is only an error signal.
-  await bumpCounter(env, inserted ? "webhook_accepted" : "webhook_duplicate");
+  if (!opts.source || opts.source === "webhook") {
+    await bumpCounter(env, inserted ? "webhook_accepted" : "webhook_duplicate");
+  }
   // Live status bubble immediately, even in sleep. Edits get none
   // (the original bubble is still up). A redelivery whose bubble
   // send failed before retries here; a done row never re-bubbles.
   let statusMessageId = null;
-  if ((upd.message || cq) && !queuedLocalCommand) {
-    const row = await env.DB.prepare(
-      "SELECT done,status_message_id FROM queue WHERE update_id=?"
-    ).bind(upd.update_id).first().catch(() => null);
-    if (row && !row.done) {
-      statusMessageId = row.status_message_id || null;
-      if (!statusMessageId) {
-        statusMessageId = await sendStatusBubble(env, actorMsg.chat.id);
-        if (statusMessageId) {
-          await env.DB.prepare(
-            "UPDATE queue SET status_message_id=? WHERE update_id=? "
-            + "AND status_message_id IS NULL"
-          ).bind(statusMessageId, upd.update_id).run().catch(() => {});
-        }
-      }
-    }
+  let receipt = null;
+  if (opts.suppressVisible) {
+    receipt = await recordVisibleReceipt(env, {
+      update_id: upd.update_id, chat_id: actorMsg.chat.id,
+      kind: receiptKind("bubble"), state: "synthetic_suppressed",
+      receipt_message_id: null, receipt_at: now });
+  } else if (queuedLocalCommand) {
+    // Explicit fallback: the awake daemon answers this command; the
+    // worker sends no bubble for it, and that is recorded, not silent.
+    receipt = await recordVisibleReceipt(env, {
+      update_id: upd.update_id, chat_id: actorMsg.chat.id,
+      kind: receiptKind("local_command"), state: "daemon_queued",
+      receipt_message_id: null, receipt_at: now });
+    await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
+  } else if (upd.edited_message && !upd.message && !cq) {
+    receipt = await recordVisibleReceipt(env, {
+      update_id: upd.update_id, chat_id: actorMsg.chat.id,
+      kind: receiptKind("edit"), state: "edit_original_bubble",
+      receipt_message_id: null, receipt_at: now });
+  } else if (upd.message || cq) {
+    // Atomic bubble claim: concurrent redeliveries send exactly one
+    // bubble; the loser records bubble_claim_pending and the
+    // winner's sent/failed row replaces it.
+    const out = await claimAndSendBubble(
+      env, upd, actorMsg.chat.id, now, receiptKind("bubble"));
+    statusMessageId = out.statusMessageId;
+    receipt = out.receipt;
+  } else {
+    receipt = await recordVisibleReceipt(env, {
+      update_id: upd.update_id, chat_id: actorMsg.chat.id,
+      kind: receiptKind("other"), state: "no_visible_receipt",
+      receipt_message_id: null, receipt_at: now });
+    await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
   }
+  if (ownerClaim) await markOwnerCodeQueued(env, ownerClaim, receipt);
   const pending = await pendingCount(env);
   // Relay: push to the daemon over the Durable Object WebSocket now
   // (no polling, no cron delivery). A duplicate redelivery of a
   // still-pending row re-pushes; the daemon dedupes locally.
   let pushed = 0;
-  if (relay && pending > 0) pushed = await notifyRelay(env);
+  if (relay && pending > 0 && !opts.suppressVisible) {
+    pushed = await notifyRelay(env);
+  }
   // Redelivery of an already-done row must not wake again, and an
   // awake daemon needs no wake email.
   let wake = "none";
-  if ((inserted || pending > 0) && !awake) {
+  if ((inserted || pending > 0) && !awake && !opts.suppressVisible) {
     const claimedRaw = await getMeta(env, "unanswered_claimed");
     const claimedAt = Number(await getMeta(env, "unanswered_claimed_at")) || 0;
     const claimed = claimedAt && now - claimedAt <= CLAIMED_TTL
@@ -1130,7 +2439,8 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
   }
   return { ok: true, queued: inserted, duplicate: !inserted, pending,
            wake, status_message_id: statusMessageId,
-           relay, awake, pushed,
+           relay, awake, pushed, receipt,
+           ...(ownerClaim ? { owner_code: ownerClaim } : {}),
            ...(queuedLocalCommand
              ? { local_command: queuedLocalCommand } : {}) };
 }
@@ -1151,10 +2461,19 @@ export async function cleanupOldQueue(env, now) {
     + "AND ts<?").bind(now - PENDING_PAYLOAD_TTL).first().catch(() => null);
   const expiredCount = expired ? Number(expired.c) || 0 : 0;
   if (expiredCount) {
+    const doomed = await env.DB.prepare(
+      "SELECT update_id FROM queue WHERE done=0 AND payload IS NOT NULL "
+      + "AND ts<? LIMIT 200").bind(now - PENDING_PAYLOAD_TTL).all()
+      .catch(() => null);
     await env.DB.prepare(
       "UPDATE queue SET held=1, payload=NULL, lease_until=NULL "
       + "WHERE done=0 AND payload IS NOT NULL AND ts<?"
     ).bind(now - PENDING_PAYLOAD_TTL).run().catch(() => {});
+    // Expired work will never run: release its owner code so the
+    // owner's resend queues instead of being suppressed.
+    await releaseOwnerCodes(env,
+      ((doomed && doomed.results) || []).map((r) => r.update_id),
+      "expired").catch(() => {});
     await notifyHeld(env, expiredCount, "expired").catch(() => {});
   }
   // Dedupe/uniqueness rows share one retention floor: done queue
@@ -1166,6 +2485,10 @@ export async function cleanupOldQueue(env, now) {
   ).bind(dedupeCutoff).run();
   await env.DB.prepare("DELETE FROM local_commands WHERE ts<?")
     .bind(dedupeCutoff).run();
+  await env.DB.prepare("DELETE FROM owner_codes WHERE ts<?")
+    .bind(dedupeCutoff).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM visible_receipts WHERE ts<?")
+    .bind(dedupeCutoff).run().catch(() => {});
   await env.DB.prepare(
     "DELETE FROM idempotency WHERE ts<?"
   ).bind(now - IDEMPOTENCY_TTL).run().catch(() => {});
@@ -1930,12 +3253,91 @@ export class InboxHub {
       try {
         if (!upd || !Number.isInteger(upd.update_id)) {
           this.sql().exec("UPDATE receipts SET state='quarantine', updated=? WHERE key=?", now, r.key);
+          await bumpCounter(this.env, "visible_receipt_fallback")
+            .catch(() => {});
           continue;
         }
         const msg = upd.message || upd.edited_message || null;
         const cq = upd.callback_query || null;
         const actorMsg = msg || (cq && cq.message) || null;
         const actor = msg ? msg.from : cq ? cq.from : null;
+        // Gap detection BEFORE any last_seen advance on either mover
+        // path below. The webhook attempt may have reached the inbox
+        // precisely because D1 was down, in which case its own
+        // detectGap failed and last_seen deliberately did not move;
+        // advancing here without detecting would silently swallow
+        // the gap. If detection fails again, do not advance: the
+        // next update re-detects the (possibly wider) gap and
+        // recovery dedupes this already-landed update. When the
+        // webhook already detected/advanced, this is a no-op
+        // (uid <= last_seen + 1), so nothing is double-counted.
+        let moverGap = null, moverGapDetectFailed = false;
+        try {
+          moverGap = await detectGap(this.env, upd);
+        } catch (e) {
+          moverGapDetectFailed = true;
+          await bumpCounter(this.env, "gap_detect_failed")
+            .catch(() => {});
+        }
+        const advanceMoverLastSeen = async () => {
+          if (moverGapDetectFailed) return;
+          try {
+            await advanceLastSeen(this.env, upd.update_id);
+          } catch (e) {
+            await bumpCounter(this.env,
+                              "gap_last_seen_advance_failed")
+              .catch(() => {});
+          }
+        };
+        // Bounded recovery after this update has landed and its
+        // visible receipt/notice is out, mirroring the webhook path;
+        // cron remains the retry path if this run does not complete.
+        const recoverMoverGap = async () => {
+          if (!moverGap) return;
+          await recoverGap(this.env, {}).catch(() => null);
+        };
+        // A coded message that reached the inbox (primary down at
+        // claim time) is registry-checked here too: duplicate /
+        // conflict never queues from the mover either, and a repeat
+        // against a still-in-flight first claim is held as
+        // code_pending for cron resolution, exactly as on the
+        // webhook path. A failed notice keeps the inbox row for
+        // retry instead of deleting the only copy.
+        let moverClaim = null;
+        if (upd.message && !localCommandOf(upd.message)
+            && ownerCodeEnabled(this.env) && ownerCodeOf(upd.message)
+            && actorMsg && isPrivateOwner(
+                 { from: actor, chat: actorMsg.chat }, this.env)) {
+          moverClaim = await claimOwnerCode(this.env, upd, now,
+                                            { countDuplicate: false });
+          if (moverClaim && moverClaim.state !== "first") {
+            if (moverClaim.state === "pending") {
+              await this.env.DB.prepare(
+                "INSERT OR IGNORE INTO local_commands"
+                + "(update_id,ts,state,payload) VALUES(?,?,?,?)"
+              ).bind(upd.update_id, now, "code_pending",
+                     r.payload).run().catch(() => {});
+            }
+            const notice = await sendOwnerCodeNotice(
+              this.env, upd, moverClaim, now, {}).catch(() => null);
+            if (moverClaim.state !== "pending"
+                && (!notice || notice.state === "failed")) {
+              throw new Error("owner-code-notice-failed");
+            }
+            if (moverClaim.state !== "pending") {
+              await bumpCounter(this.env,
+                                "owner_code_" + moverClaim.state)
+                .catch(() => {});
+            }
+            this.sql().exec(
+              "UPDATE receipts SET state='moved', payload=NULL, updated=? WHERE key=?",
+              now, r.key);
+            await bumpCounter(this.env, "inbox_moved").catch(() => {});
+            await advanceMoverLastSeen();
+            await recoverMoverGap();
+            continue;
+          }
+        }
         const ins = await this.env.DB.prepare(
           "INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,payload,ts) VALUES(?,?,?,?,?,?)"
         ).bind(upd.update_id,
@@ -1955,6 +3357,14 @@ export class InboxHub {
             this.sql().exec(
               "UPDATE receipts SET state='dead_letter', last_error='hash-conflict', updated=? WHERE key=?",
               now, r.key);
+            await releaseOwnerCodes(this.env, [upd.update_id],
+                                    "dead_letter").catch(() => {});
+            await recordVisibleReceipt(this.env, {
+              update_id: upd.update_id,
+              chat_id: actorMsg && actorMsg.chat ? actorMsg.chat.id : null,
+              kind: "inbox_moved", state: "dead_letter",
+              receipt_message_id: null, receipt_at: now })
+              .catch(() => {});
             await alertOwner(this.env,
               "⚠️ تعارض hash رسید پل هنگام انتقال؛ dead-letter شد.").catch(() => {});
             continue;
@@ -1964,13 +3374,60 @@ export class InboxHub {
           "UPDATE receipts SET state='moved', payload=NULL, updated=? WHERE key=?",
           now, r.key);
         await bumpCounter(this.env, "inbox_moved").catch(() => {});
+        await advanceMoverLastSeen();
+        // Visible receipt for the fallback path: bubble now that the
+        // row is durably queued (local commands/cancels/edits get an
+        // explicit fallback state instead of silence).
+        try {
+          const isLocal = (upd.message && localCommandOf(upd.message))
+            || (cq && cq.data === "__cancel__");
+          if (actorMsg && actor && isPrivateOwner(
+                { from: actor, chat: actorMsg.chat }, this.env)) {
+            if (!isLocal && (upd.message || cq)) {
+              const out = await claimAndSendBubble(
+                this.env, upd, actorMsg.chat.id, now,
+                "inbox_moved_bubble");
+              if (moverClaim) {
+                await markOwnerCodeQueued(this.env, moverClaim,
+                                          out.receipt);
+              }
+            } else {
+              await recordVisibleReceipt(this.env, {
+                update_id: upd.update_id, chat_id: actorMsg.chat.id,
+                kind: "inbox_moved",
+                state: isLocal ? "inbox_moved_local_fallback"
+                               : "edit_original_bubble",
+                receipt_message_id: null, receipt_at: now });
+              await bumpCounter(this.env, "visible_receipt_fallback")
+                .catch(() => {});
+            }
+          } else {
+            await recordVisibleReceipt(this.env, {
+              update_id: upd.update_id,
+              chat_id: actorMsg && actorMsg.chat ? actorMsg.chat.id : null,
+              kind: "inbox_moved", state: "ignored_not_owner",
+              receipt_message_id: null, receipt_at: now });
+            await bumpCounter(this.env, "visible_receipt_fallback")
+              .catch(() => {});
+          }
+        } catch (e) { /* receipt best-effort; row already durable */ }
         await notifyRelay(this.env).catch(() => {});
+        await recoverMoverGap();
       } catch (e) {
         const attempts = (r.attempts || 0) + 1;
         if (attempts >= INBOX_MAX_ATTEMPTS || now - r.created >= 86400) {
           this.sql().exec(
             "UPDATE receipts SET state='dead_letter', attempts=?, last_error='move-failed', updated=? WHERE key=?",
             attempts, now, r.key);
+          if (upd && Number.isInteger(upd.update_id)) {
+            await releaseOwnerCodes(this.env, [upd.update_id],
+                                    "dead_letter").catch(() => {});
+            await recordVisibleReceipt(this.env, {
+              update_id: upd.update_id, chat_id: null,
+              kind: "inbox_moved", state: "dead_letter",
+              receipt_message_id: null, receipt_at: now })
+              .catch(() => {});
+          }
           await alertOwner(this.env,
             "⚠️ رسید پل پس از تلاش‌های داخلی به dead-letter رفت.").catch(() => {});
         } else {
@@ -1987,6 +3444,84 @@ export class InboxHub {
     this.sql().exec("UPDATE receipts SET payload=NULL, state='moved' WHERE state='quarantine' AND created<?", now - 86400);
     await this.schedule();
   }
+}
+
+// ------------------------------------------------ staging getUpdates probe
+// Staging-only (capability env is "0" on live): signed endpoint that
+// calls Bale getUpdates with the Worker-held bot token and receipts
+// every returned update through the same durable path, returning
+// sanitized metadata only (no text, no file_id, no URL/secret).
+export function stagingProbeEnabled(env) {
+  return env.STAGING_WEBHOOK_FAIL_500 === "1";
+}
+export function updateKind(upd) {
+  const msg = (upd && (upd.message || upd.edited_message)) || null;
+  if (upd && upd.callback_query) return "callback";
+  if (!msg) return "other";
+  if (msg.voice) return "voice";
+  if (msg.photo) return "photo";
+  if (msg.document) return "document";
+  if (msg.audio) return "audio";
+  if (msg.video) return "video";
+  if (typeof msg.text === "string") {
+    return localCommandOf(msg) ? "local_command" : "text";
+  }
+  return "message";
+}
+export async function stagingGetUpdates(env, body = {}) {
+  const params = {};
+  if (Number.isInteger(body.offset)) params.offset = body.offset;
+  params.limit = Math.max(1, Math.min(100,
+    Number.isInteger(body.limit) ? body.limit : 10));
+  params.timeout = Math.max(0, Math.min(25,
+    Number.isInteger(body.timeout) ? body.timeout : 0));
+  await bumpCounter(env, "staging_getupdates_calls").catch(() => {});
+  const started = Date.now();
+  const out = await bale(env, "getUpdates", params);
+  const elapsedMs = Date.now() - started;
+  if (!out || out.ok !== true || !Array.isArray(out.result)) {
+    await bumpCounter(env, "staging_getupdates_errors").catch(() => {});
+    return { ok: false, elapsed_ms: elapsedMs, params,
+             error: safeErr(out && out.description, "getUpdates"),
+             error_code: Number(out && out.error_code) || null,
+             returned: 0, updates: [] };
+  }
+  const updates = [];
+  for (const upd of out.result) {
+    let receipt = null;
+    try {
+      const r = await durableWebhook(env, upd,
+        { rawPayload: JSON.stringify(upd), source: "getupdates" });
+      receipt = { queued: !!r.queued, duplicate: !!r.duplicate,
+                  local_command: r.local_command || null,
+                  fallback_inbox: !!r.fallback_inbox,
+                  owner_code: r.owner_code
+                    ? { code: r.owner_code.code,
+                        state: r.owner_code.state } : null,
+                  visible_receipt: r.receipt
+                    ? { kind: r.receipt.kind, state: r.receipt.state,
+                        receipt_message_id:
+                          r.receipt.receipt_message_id ?? null,
+                        receipt_at: r.receipt.receipt_at ?? null }
+                    : null,
+                  ignored: r.ignored || null };
+    } catch (e) {
+      receipt = { error: safeErr(e, "receipt") };
+    }
+    const msg = (upd && (upd.message || upd.edited_message)) || null;
+    updates.push({ update_id: Number.isInteger(upd && upd.update_id)
+                     ? upd.update_id : null,
+                   kind: updateKind(upd),
+                   message_id: msg && Number.isInteger(msg.message_id)
+                     ? msg.message_id : null,
+                   receipt });
+  }
+  if (updates.length) {
+    await bumpCounter(env, "staging_getupdates_returned", updates.length)
+      .catch(() => {});
+  }
+  return { ok: true, elapsed_ms: elapsedMs, params,
+           returned: updates.length, updates };
 }
 
 // ------------------------------------------------------------------- main
@@ -2027,7 +3562,7 @@ export default {
       try { upd = JSON.parse(rawText); } catch (e) { /* malformed */ }
       try {
         const result = await durableWebhook(env, upd,
-          { rawPayload: rawText });
+          { rawPayload: rawText, ctx });
         await bumpCounter(env, "webhook_received").catch(() => {});
         return Response.json(result);
       } catch (e) {
@@ -2091,6 +3626,7 @@ export default {
         controlled_webhook_fail_500:
           await controlledWebhookFail500(env),
         watchdog: await watchdogHealth(env),
+        gap_recovery: await gapRecoveryHealth(env),
         inbox: await inboxState(env),
         ws_connected: wsConnected,
         config: {
@@ -2103,6 +3639,10 @@ export default {
           relay_secret: typeof env.RELAY_SECRET === "string"
             && env.RELAY_SECRET.length >= MIN_SECRET_LEN,
           allowed_user_id: !!Number(env.ALLOWED_USER_ID),
+          gap_recovery_enabled: gapRecoveryGate(env),
+          owner_code_enabled: ownerCodeEnabled(env),
+          visible_receipts_enabled: visibleReceiptsEnabled(env),
+          staging_capability: stagingProbeEnabled(env),
           wake_email: !!env.WAKE_EMAIL,
           from_email: !!env.FROM_EMAIL,
           worker_url: !!env.WORKER_URL,
@@ -2254,6 +3794,60 @@ export default {
         last_error_message: errMsg || null,
       });
     }
+    if (path === "/staging/get-updates" && req.method === "POST") {
+      if (!stagingProbeEnabled(env)) return deny(404);
+      return Response.json(await stagingGetUpdates(env, parseBody()));
+    }
+    if (path === "/staging/gap-recovery" && req.method === "POST") {
+      if (!stagingProbeEnabled(env)) return deny(404);
+      const body = parseBody();
+      return Response.json({ ok: true,
+        recovery: await recoverGap(env, { force: body.force === true }),
+        gap_recovery: await gapRecoveryHealth(env) });
+    }
+    // Synthetic staging update: signed + staging-capability only.
+    // Feeds one fabricated owner update through the exact durable
+    // path (gap detection, owner-code registry, queue, receipt
+    // recording) with all Bale-visible sends and wake suppressed, so
+    // staging can be verified with zero owner inputs. Live binds the
+    // capability to "0", so this route is 404 there.
+    if (path === "/staging/synthetic" && req.method === "POST") {
+      if (!stagingProbeEnabled(env)) return deny(404);
+      const body = parseBody();
+      const owner = Number(env.ALLOWED_USER_ID);
+      const text = typeof body.text === "string" ? body.text : "";
+      const caption = typeof body.caption === "string"
+        ? body.caption : "";
+      if (!Number.isInteger(body.update_id) || body.update_id <= 0
+          || (!text && !caption) || text.length > 500
+          || caption.length > 500 || !owner) {
+        return Response.json({ ok: false, error: "bad-synthetic" },
+                             { status: 400 });
+      }
+      const inner = {
+        message_id: Number.isInteger(body.message_id)
+          ? body.message_id : body.update_id,
+        date: now,
+        from: { id: owner }, chat: { id: owner, type: "private" } };
+      if (caption) {
+        inner.caption = caption;
+        inner.photo = [{ file_id: "synthetic-photo",
+          file_unique_id: typeof body.photo_unique_id === "string"
+            && body.photo_unique_id
+            ? body.photo_unique_id.slice(0, 64) : "synthetic-photo" }];
+      } else {
+        inner.text = text;
+      }
+      const upd = body.edited === true
+        ? { update_id: body.update_id, edited_message: inner }
+        : { update_id: body.update_id, message: inner };
+      const result = await durableWebhook(env, upd, {
+        rawPayload: JSON.stringify(upd), source: "synthetic",
+        suppressVisible: true,
+        smtp: async () => "synthetic-no-wake" });
+      return Response.json({ ok: true, result,
+        gap_recovery: await gapRecoveryHealth(env) });
+    }
     if (path === "/test-wake" && req.method === "POST") {
       const force = url.searchParams.get("force") === "1";
       const wake = await wakeEmail(env, { force, pending: await pendingCount(env) });
@@ -2266,6 +3860,9 @@ export default {
   async scheduled(event, env, ctx) {
     await ensureSchema(env);
     await processLocalCommandRetries(env, nowSec()).catch(() => {});
+    await processOwnerCodePending(env, nowSec()).catch(() => {});
+    await processBubbleRetries(env, nowSec()).catch(() => {});
+    await recoverGap(env, {}).catch(() => {});
     const now = nowSec();
     const age = await heartbeatAge(env, now);
     const asleep = age === null || age >= LEASE_TTL;
@@ -2275,7 +3872,11 @@ export default {
       // Relay: webhook is permanent. Cron only repairs drift
       // (hourly re-arm), retries the wake email while asleep and
       // cleans up; delivery is the WebSocket push, never cron.
-      if (env.WEBHOOK_WATCHDOG_ENABLED === "1") {
+      if (env.WEBHOOK_WATCHDOG_ENABLED === "1"
+          && stagingProbeEnabled(env)
+          && (await getMeta(env, "staging_pause_watchdog")) === "1") {
+        arm = "watchdog:paused-staging";
+      } else if (env.WEBHOOK_WATCHDOG_ENABLED === "1") {
         const wd = await watchdogTick(env, {
           now, expectedUrl: webhookUrl(env),
           lastWebhookAt: Number(await getMeta(env, "last_webhook_at")) || 0,

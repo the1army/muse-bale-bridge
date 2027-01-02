@@ -34,6 +34,11 @@ class FakeDB {
       this.queue.push({id:this.nextId++,update_id:a[0],message_id:a[1],chat_id:a[2],user_id:a[3],payload:a[4],ts:a[5],done:0,status_message_id:777});return done(1);}
     if(sql.startsWith("SELECT done,status_message_id FROM queue")){const r=this.queue.find(x=>x.update_id===a[0]);return done(0,r?[{done:r.done,status_message_id:r.status_message_id}]:[]);}
     if(sql.startsWith("SELECT COUNT(*) AS c FROM queue WHERE done=0"))return done(0,[{c:this.queue.filter(r=>!r.done).length}]);
+    if(sql.startsWith("INSERT INTO visible_receipts")){this.receipts=this.receipts||new Map();const prev=this.receipts.get(a[0]);this.receipts.set(a[0],{update_id:a[0],chat_id:a[1],kind:a[2],state:prev&&prev.receipt_message_id&&!a[4]?prev.state:a[3],receipt_message_id:a[4]??(prev?prev.receipt_message_id:null),receipt_at:a[5]??(prev?prev.receipt_at:null),ts:a[6]});return done(1);}
+    if(sql.startsWith("INSERT OR IGNORE INTO owner_codes")){this.codes=this.codes||new Map();if(this.codes.has(a[0]))return done(0);this.codes.set(a[0],{code:a[0],content_hash:a[1],first_update_id:a[2],state:a[3],ts:a[4]});return done(1);}
+    if(sql.startsWith("SELECT content_hash,first_update_id,state FROM owner_codes")){const r=(this.codes||new Map()).get(a[0]);return done(0,r?[r]:[]);}
+    if(sql.startsWith("UPDATE owner_codes SET state='queued'")){const r=(this.codes||new Map()).get(a[2]);if(r&&r.first_update_id===a[3]){r.state="queued";r.receipt_message_id=a[0];r.receipt_at=a[1];return done(1);}return done(0);}
+    if(sql.startsWith("DELETE FROM owner_codes")){const r=(this.codes||new Map()).get(a[0]);if(r&&r.first_update_id===a[1]){this.codes.delete(a[0]);return done(1);}return done(0);}
     throw new Error("unhandled "+sql);
   }
 }
@@ -65,20 +70,24 @@ test("mismatch and missing with pending=0: exactly one attempt x30", async()=>{
     const r=await watchdogTick(e,d); assert.equal(r.result,"rearmed");
     assert.equal(r.pending_before,0); assert.equal(d.arms,1);} });
 
-test("backlog: first check no arm, second check arms x30", async()=>{
+test("pending is record-only: backlog never arms x30 (10 checks each)", async()=>{
   for(let i=0;i<N;i++){ const e=env(); let cur=match(3);
     const d=deps(()=>cur,100000,()=>{cur=match(3);return "armed";});
-    assert.equal((await watchdogTick(e,d)).result,"no-trigger"); assert.equal(d.arms,0);
-    const r=await watchdogTick(e,{...d,now:100060});
-    assert.equal(r.result,"rearmed"); assert.equal(r.trigger,"backlog-2-checks");
-    assert.equal(r.pending_before,3); assert.equal(r.pending_after,3);} });
+    for(let c=0;c<10;c++){
+      const r=await watchdogTick(e,{...d,now:100000+c*60});
+      assert.equal(r.result,"no-trigger"); assert.equal(r.pending,3); }
+    assert.equal(d.arms,0);
+    assert.equal(e.DB.wd.last_pending,3); // recorded, not a trigger
+    assert.equal(e.DB.wd.backlog_streak,10); } });
 
-test("delivery error + backlog arms on first check x30", async()=>{
+test("delivery error + pending never arms (record-only) x30", async()=>{
   for(let i=0;i<N;i++){ const e=env(); const now=100000;
     let cur=match(2,{last_error_date:now-30,last_error_message:"Connection timed out"});
     const d=deps(()=>cur,now,()=>{cur=match(2);return "armed";});
-    const r=await watchdogTick(e,d); assert.equal(r.trigger,"delivery-error-backlog");
-    assert.equal(d.arms,1);} });
+    for(let c=0;c<5;c++)
+      assert.equal((await watchdogTick(e,{...d,now:now+c*60})).result,"no-trigger");
+    assert.equal(d.arms,0);
+    assert.equal(e.DB.wd.last_pending,2); } });
 
 test("our-endpoint error never triggers x30; stale error never x30", async()=>{
   for(let i=0;i<N;i++){ const e=env(); const now=100000;
@@ -112,13 +121,14 @@ test("cooldown: proven mismatch bypasses once within 3/hour cap x30", async()=>{
     assert.equal((await watchdogTick(e,{...d,now:100120})).result,"cooldown");
     assert.equal(d.arms,2);} });
 
-test("cooldown still blocks backlog trigger x30", async()=>{
+test("pending after rearm does not retrigger in cooldown x30", async()=>{
   for(let i=0;i<N;i++){ const e=env(); let cur={url:"",pending_update_count:0};
     const d=deps(()=>cur,100000,()=>{cur=match(5);return "armed";});
     assert.equal((await watchdogTick(e,d)).result,"rearmed");
     cur=match(5,{last_error_date:100030,last_error_message:"timeout"});
     assert.equal((await watchdogTick(e,{...d,now:100060})).result,
-      "cooldown"); assert.equal(d.arms,1);} });
+      "no-trigger"); assert.equal(d.arms,1);
+    assert.equal(e.DB.wd.last_pending,5);} });
 
 test("every tick persists result incl info-failed; stale>180 alert x30", async()=>{
   for(let i=0;i<N;i++){ const e=env(); let alerts=0;
@@ -178,9 +188,12 @@ test("counters exact + no secret/url in state x30", async()=>{
     assert.ok(!JSON.stringify(e.DB.wd).includes("SECRETVALUE"));
     assert.ok(!JSON.stringify(c).includes("SECRETVALUE")); } });
 
-test("trigger table: age is not an input", ()=>{
-  assert.equal(watchdogTrigger({urlState:"match",pending:0,backlogStreak:99,
+test("trigger table: age/pending/error are not inputs", ()=>{
+  assert.equal(watchdogTrigger({urlState:"match",pending:99,backlogStreak:99,
     deliveryError:{fresh:true,ours:false}}),null);
+  assert.equal(watchdogTrigger({urlState:"unknown",pending:99}),null);
+  assert.equal(watchdogTrigger({urlState:"missing",pending:0}),"url-missing");
+  assert.equal(watchdogTrigger({urlState:"mismatch",pending:99}),"url-mismatch");
   assert.equal(classifyDeliveryError({last_error_date:100,last_error_message:"429"},120,0).ours,true);
 });
 

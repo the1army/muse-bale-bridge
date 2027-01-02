@@ -298,7 +298,8 @@ python3 tests/test_extras.py      # transcribe/status panel/installer
 python3 tests/test_bale_shim.py   # send-bale shim + hook payload
 python3 tests/test_sleep_wake.py  # sleep sync client/drain/config
 python3 tests/test_relay.py       # relay client/ws/integrity/crash
-node --test sleep-worker/tests/worker.test.mjs  # sleep+relay worker
+python3 tests/test_deploy_guard.py  # deploy-script guard (skips if absent)
+node --test sleep-worker/tests/worker.test.mjs sleep-worker/tests/inbox.test.mjs sleep-worker/tests/watchdog.test.mjs sleep-worker/tests/gap-code-receipt.test.mjs  # sleep+relay worker
 ```
 
 ## Security review
@@ -345,7 +346,7 @@ the webhook before the first getUpdates and drains the cloud queue.
 ## Versioning
 
 Semantic versioning: breaking change → major, new feature → minor,
-bug fix → patch. Current version: 1.6.0
+bug fix → patch. Current version: 1.7.0
 (`bridge/__init__.py: __version__`). Every update bumps the version
 by its importance and gets Persian notes in CHANGELOG.md (and a
 GitHub Release when the maintainer publishes one).

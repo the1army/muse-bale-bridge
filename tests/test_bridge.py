@@ -1273,7 +1273,7 @@ except ValueError:
 check("attachment count capped at 10", _ok)
 
 
-# --- v1.5.4 Sama gaps: path forms, symlink, late file, durable notice ---
+# --- v1.5.4 review gaps: path forms, symlink, late file, durable notice ---
 for _form in ("sandbox://workspace/outbox/ok.txt", "file:///tmp/ok.txt",
               "C:\\tmp\\ok.txt"):
     check(f"unsupported path form rejected {_form[:12]}",
@@ -1320,7 +1320,7 @@ check("durable partial park notice exactly once",
       sum(1 for m, p in sent if "بخشی از جوابم رسید" in p.get("text", "")) == 1
       and load_json(_np)["_park_notice"]["state"] == "notified")
 
-# --- v1.5.5 Sama gaps: corrupt/legacy park records, caps, candidates ---
+# --- v1.5.5 review gaps: corrupt/legacy park records, caps, candidates ---
 import bridge.daemon as _dm
 sent.clear()
 for _i in range(10):
@@ -1390,7 +1390,7 @@ check("transient attachment parks after 10 separate tries with notice",
       and (daemon.queue.dir / "failed" / f"{_tr}.json").exists())
 
 
-# --- v1.5.6 Sama gaps: sweep starvation, sidecar, legacy owner ---
+# --- v1.5.6 review gaps: sweep starvation, sidecar, legacy owner ---
 # 950 terminal + 50 pending: one sweep must reach all 50 pending
 d156 = fresh_daemon("d-156")
 _fd = d156.queue.dir / "failed"; _fd.mkdir(parents=True, exist_ok=True)

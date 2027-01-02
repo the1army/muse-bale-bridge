@@ -1476,4 +1476,51 @@ check("protected first candidate skipped for valid second",
       and d156e.validate_attachment("outbox/link.txt")[0].read_text() == "ok")
 
 
+# Duplicate-bubble guard: edit failure + unconfirmed delete keeps the
+# old bubble and sends NO replacement (one visible bubble).
+class EditDeleteUncertainClient(MockClient):
+    def call(self, method, payload=None, timeout=35, multipart=None,
+             retries=None, idempotency_key=None):
+        sent.append((method, payload))
+        if method == "editMessageText":
+            return {"ok": False, "description": "relay unreachable"}
+        if method == "deleteMessage":
+            return {"ok": False, "error_code": 409,
+                    "description": "idempotency-uncertain"}
+        return {"ok": True, "result": {"message_id": 99}}
+    def send_message(self, chat_id, text, thread=None, reply_to=None,
+                     reply_markup=None, rich=False, idempotency_key=None):
+        sent.append(("sendMessage", {"chat_id": chat_id, "text": text,
+                                     "idempotency_key": idempotency_key}))
+        return {"ok": True, "result": {"message_id": 99}}
+ddup = fresh_daemon("d-status-duplicate-guard",
+                    client=EditDeleteUncertainClient())
+ddup.queue.put_request({"id": "rid-dup", "chat_id": 111, "text": "x"})
+ddup._thinking["rid-dup"] = {"chat_id": 111, "message_id": 355,
+    "created_at": _time.time(), "updated_at": _time.time(),
+    "base_text": "⏳", "text": "⏳", "custom": True}
+sent.clear()
+_dup_ok = all(ddup.update_status("rid-dup", "⏳ مرحله تازه") is True
+              for _ in range(30))
+check("unconfirmed delete x30: no replacement bubble, old retained",
+      _dup_ok
+      and ddup._thinking["rid-dup"]["message_id"] == 355
+      and not any(m == "sendMessage" for m, _ in sent)
+      and len(load_json(TMP / "d-status-duplicate-guard"
+                        / "status_cleanup.json")) == 1)
+# Creating claim fences adoption/stage race; stable creation key.
+ddup._status_creating.add("rid-creating")
+sent.clear()
+ddup.send_thinking("rid-creating", 111, status_message_id=396)
+check("creating claim fences second bubble",
+      "rid-creating" not in ddup._thinking and not sent)
+ddup._status_creating.discard("rid-creating")
+sent.clear()
+ddup.send_thinking("rid-stable", 111)
+check("status creation uses stable per-rid idempotency key",
+      any(m == "sendMessage"
+          and p.get("idempotency_key") == "status-bubble-rid-stable"
+          for m, p in sent))
+
+
 print(f"ALL PASS ({PASS} checks)")

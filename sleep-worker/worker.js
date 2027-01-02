@@ -2677,6 +2677,21 @@ async function idempotencyClaim(env, key, method, now) {
     try { return { done: JSON.parse(row.result) }; } catch (e) { /* fall */ }
   }
   if (now - Number(row.ts || 0) >= IDEMPOTENCY_PENDING_STALE) {
+    if (method === "deleteMessage" && row.state === "pending") {
+      // A relay disconnect can strand this claim after Bale already
+      // deleted the bubble (or before it ran). deleteMessage is
+      // idempotent ("message not found" is success), so a stale
+      // pending delete claim is safely taken over instead of
+      // returning idempotency-uncertain forever for the stable
+      // per-bubble cleanup key. Conditional on the exact old ts:
+      // exactly one concurrent retry wins the takeover.
+      const take = await env.DB.prepare(
+        "UPDATE idempotency SET ts=? WHERE key=? "
+        + "AND method='deleteMessage' AND state='pending' AND ts=?")
+        .bind(now, key, row.ts).run();
+      if (take.meta && take.meta.changes) return { claimed: true };
+      return { pending: true };
+    }
     return { uncertain: true };
   }
   return { pending: true };

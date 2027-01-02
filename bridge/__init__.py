@@ -11,4 +11,4 @@ marker ``hsurr:custom.bale-bridge`` and the real surrogate is resolved
 per call (see bridge.bale.BaleClient._current_token).
 """
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"

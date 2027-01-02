@@ -174,6 +174,12 @@ class FakeDB {
       return done(0, r ? [{ method: r.method, state: r.state,
                             result: r.result, ts: r.ts }] : []);
     }
+    if (sql.startsWith("UPDATE idempotency SET ts=?")) {
+      const r = this.idem.get(a[1]);
+      if (!r || r.method !== "deleteMessage" || r.state !== "pending"
+          || r.ts !== a[2]) return done(0);
+      r.ts = a[0]; return done(1);
+    }
     if (sql.startsWith("UPDATE idempotency SET state='done'")) {
       const r = this.idem.get(a[1]);
       if (!r) return done(0);
@@ -621,6 +627,21 @@ test("relay delete stable key: failure releases, retry re-attempts", async () =>
   assert.equal(third.body.deduped, true);
   assert.equal(baleCalls.filter(
     (c) => c.url.endsWith("/deleteMessage")).length, 2);
+});
+
+
+test("relay delete stale pending claim is taken over, not uncertain forever", async () => {
+  const env = relayEnv(); baleCalls = []; baleFailDelete = false;
+  for (let i = 0; i < 30; i++) {
+    const key = `status-delete-${OWNER}-${355 + i}`;
+    env.DB.idem.set(key, { key, method: "deleteMessage", state: "pending",
+      result: null, ts: Math.floor(Date.now() / 1000) - 3600 });
+    const out = await relayApiCall(env, "deleteMessage",
+      { chat_id: OWNER, message_id: 355 + i }, key);
+    assert.equal(out.body.ok, true);
+  }
+  assert.equal(baleCalls.filter(
+    (c) => c.url.endsWith("/deleteMessage")).length, 30);
 });
 
 test("tokens in sleep shows last recorded usage with age", async () => {

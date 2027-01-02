@@ -24,6 +24,7 @@ Reliability rules:
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import math
 import os
@@ -297,6 +298,9 @@ class Daemon:
         # sent; a failed delivery returns to ACTIVE, full success
         # moves to CLOSING via clear_thinking's tombstone.
         self._status_delivering: set[str] = set()
+        # One in-flight bubble creation per request: Worker receipt
+        # adoption and daemon stage creation must not race into two.
+        self._status_creating: set[str] = set()
         self._last_status_sweep = 0.0
         # Terminal parked records already seen, keyed by path +
         # (mtime_ns, size): sweep scans past them without re-reading,
@@ -672,6 +676,25 @@ class Daemon:
                     self._save_status_cleanup()
         return done
 
+    def _send_status_message(self, rid: str, chat_id, text: str,
+                             thread=None, replace_of=None) -> dict:
+        """Send one status bubble with a stable relay key per request
+        (or per replaced bubble), so a lost relay response returns
+        the first bubble id instead of creating a second bubble."""
+        key = (f"status-bubble-{rid}" if replace_of is None
+               else f"status-bubble-{rid}-replace-{replace_of}")
+        kwargs = {"thread": thread, "reply_markup": STATUS_CANCEL}
+        try:
+            params = inspect.signature(
+                self.client.send_message).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "idempotency_key" in params or any(
+                v.kind == inspect.Parameter.VAR_KEYWORD
+                for v in params.values()):
+            kwargs["idempotency_key"] = key
+        return self.client.send_message(chat_id, text, **kwargs)
+
     def _edit_or_replace_status(self, rid: str, info: dict,
                                 text: str) -> int | None:
         """Edit bubble; on failure retry without markup, then
@@ -703,11 +726,18 @@ class Daemon:
         # replacement bubble.
         if not self._status_is_live(rid, mid):
             return None
-        self.enqueue_status_cleanup(chat_id, mid, rid)
+        if not self.enqueue_status_cleanup(chat_id, mid, rid):
+            # Old bubble may still be visible (relay disconnect /
+            # uncertain delete): keeping it is one bubble; sending a
+            # replacement now would make two. Stage text retries on
+            # the next refresh after cleanup confirms deletion.
+            self.log(f"status replacement deferred {rid}: old bubble "
+                     "delete unconfirmed")
+            return mid
         if not self._status_is_live(rid, mid):
             return None
-        sent = self.client.send_message(chat_id, text,
-                                        reply_markup=STATUS_CANCEL)
+        sent = self._send_status_message(rid, chat_id, text,
+                                         replace_of=mid)
         if not sent.get("ok"):
             self.log(f"status resend failed {rid}: "
                      f"{scrub(str(sent.get('description', sent)), self.cfg.bot_token)[:160]}")
@@ -735,11 +765,11 @@ class Daemon:
         bubble on demand); ``status_message_id`` adopts a bubble the
         sleep worker already sent while asleep, so the user sees
         exactly one status message from arrival to final reply."""
+        with self._thinking_lock:
+            if rid in self._thinking or rid in self._status_creating:
+                return  # batch/race: one bubble per request
         if self.cfg.typing_indicator:
             self.client.send_chat_action(chat_id, "typing", thread)
-        with self._thinking_lock:
-            if rid in self._thinking:
-                return  # batch: one bubble per request
         initial = (text or self.cfg.thinking_text or "").strip()
         if status_message_id is None \
                 and self._inflight_status_message_id is not None:
@@ -770,8 +800,16 @@ class Daemon:
         # No reply keyboard here: deleting a keyboard-bearing
         # placeholder can drop the persistent 2x2 in Bale clients.
         # The inline cancel button is safe (glass, not reply).
-        r = self.client.send_message(chat_id, initial, thread=thread,
-                                     reply_markup=STATUS_CANCEL)
+        with self._thinking_lock:
+            if rid in self._thinking or rid in self._status_creating:
+                return
+            self._status_creating.add(rid)
+        try:
+            r = self._send_status_message(rid, chat_id, initial,
+                                          thread=thread)
+        finally:
+            with self._thinking_lock:
+                self._status_creating.discard(rid)
         if r.get("ok"):
             now = time.time()
             new_mid = (r.get("result") or {}).get("message_id")
@@ -2502,12 +2540,25 @@ class Daemon:
                 state["sent_text_chunks"] = n
                 persist()
 
+            # Attempt-scoped idempotency key: the Worker stores an
+            # ambiguous Worker->Bale failure (description "bale")
+            # under the key and replays it forever, so reusing one
+            # key across delivery attempts meant every retry
+            # returned the stored failure without ever re-asking
+            # Bale, and the reply was parked after 8 replays while
+            # the park notice (a fresh key) got through. A fresh
+            # key per delivery attempt makes each retry a real
+            # re-attempt; retries within one attempt still share a
+            # key, so a lost daemon<->Worker response cannot
+            # duplicate the send.
             if not self.send_text(
                     chat_id, text, thread, reply_to,
                     reply_markup=markup or None, rich=rich,
                     start_chunk=state.get("sent_text_chunks", 0),
                     on_chunk=on_chunk,
-                    idempotency_key=f"deliver-{rid}-text"):
+                    idempotency_key=(
+                        f"deliver-{rid}-text"
+                        f"-a{state.get('attempts', 0)}")):
                 raise RuntimeError("sendMessage failed")
             state["sent_text"] = True
             persist()
@@ -2560,12 +2611,15 @@ class Daemon:
                 try:
                     r = self.client.call(
                         method, payload, timeout=30,
-                        idempotency_key=f"deliver-{rid}-att-{i}")
+                        idempotency_key=(f"deliver-{rid}-att-{i}"
+                                         f"-a{state.get('attempts', 0)}"))
                 except TypeError:
                     r = self.client.call(method, payload, timeout=30)
             else:
                 p = validated[i]
-                kwargs = {"idempotency_key": f"deliver-{rid}-att-{i}"}
+                kwargs = {"idempotency_key": (
+                    f"deliver-{rid}-att-{i}"
+                    f"-a{state.get('attempts', 0)}")}
                 if markup is not None:
                     kwargs["reply_markup"] = markup
                     markup = None

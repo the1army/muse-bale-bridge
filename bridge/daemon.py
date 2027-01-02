@@ -1216,6 +1216,25 @@ class Daemon:
         if not isinstance(data, dict):
             self._quarantine_failed(path, "non-object record")
             return True
+        if data.get("_parked_reason") == "non-allowlisted" \
+                and not data.get("_park_notified"):
+            # Pre-fix records parked without an allowlisted
+            # destination (missing chat_id included) must never
+            # produce a user-facing warning: suppress, log only.
+            notice0 = data.get("_park_notice")
+            if not isinstance(notice0, dict):
+                notice0 = {}
+            notice0.update({"state": "notified",
+                            "suppressed": "non-allowlisted"})
+            data["_park_notice"] = notice0
+            data["_park_notified"] = True
+            try:
+                atomic_write(path, data)
+            except OSError as e:
+                self.log(f"park notice suppress persist failed {rid}: {e}")
+            self.log(f"park notice suppressed {rid} "
+                     f"reason=non-allowlisted")
+            return False
         notice = self._normalize_notice(
             data.get("_park_notice"), bool(data.get("_park_notified")))
         if notice is None:
@@ -2289,20 +2308,29 @@ class Daemon:
     # -- outbound delivery ---------------------------------------------------
     def _park_delivery(self, path: Path, rid: str, is_reply: bool,
                        chat_id=None, reason: str = "parked",
-                       partial: bool = False) -> None:
+                       partial: bool = False,
+                       notify: bool = True) -> None:
         """Park an undeliverable file AND clean up its request/claim/
         thinking placeholder, so it can never be re-claimed in a loop.
         A durable notice record is persisted in the parked file
         first, so sweep_parked tells the owner exactly once — even
         across restarts — instead of parking silently. Notices go
-        only to allowlisted chats."""
+        only to allowlisted chats. With notify=False (a delivery
+        that never had an allowlisted destination, e.g. an outbound
+        record without chat_id) the park is recorded internally
+        only: it must never turn into a user-facing "your reply
+        could not be sent" warning, because no user reply failed."""
         data = load_json(path)
         if not isinstance(data, dict):
             data = {"_parked_payload": "non-object"}
         data["_parked_reason"] = reason
         data["_park_notice"] = {
-            "state": "pending", "chat_id": chat_id,
+            "state": "pending" if notify else "notified",
+            "chat_id": chat_id,
             "partial": bool(partial), "attempts": 0, "next_try": 0}
+        if not notify:
+            data["_park_notice"]["suppressed"] = reason
+            data["_park_notified"] = True
         try:
             atomic_write(path, data)
         except OSError as e:
@@ -2314,6 +2342,7 @@ class Daemon:
                     f"{rid}.park-notice.json"
                 atomic_write(sidecar, {
                     "chat_id": chat_id, "_parked_reason": reason,
+                    "_park_notified": bool(data.get("_park_notified")),
                     "_park_notice": data["_park_notice"]})
                 self.log(f"park notice sidecar written {rid}")
             except OSError as e2:
@@ -2336,8 +2365,8 @@ class Daemon:
                 chat_id=(req0.get("chat_id")
                          if isinstance(req0, dict)
                          and req0.get("chat_id") is not None
-                         else self.cfg.owner_id),
-                reason="non-object")
+                         else self.cfg.owner_id if is_reply else None),
+                reason="non-object", notify=is_reply)
             self.log(f"parked non-object {'reply' if is_reply else 'outbound'} {rid}")
             return
         if is_reply and self.queue.is_cancelled(rid):
@@ -2354,8 +2383,13 @@ class Daemon:
         if chat_id is None and is_reply:
             chat_id = req.get("chat_id")
         if not self.cfg.chat_allowed(chat_id):
+            # No allowlisted destination (missing chat_id included):
+            # park silently. Defaulting the notice to the owner here
+            # sent a bogus "your reply could not be sent" warning
+            # for an internal outbound record (live incident,
+            # 2027-01-02) even though the real reply had arrived.
             self._park_delivery(path, rid, is_reply, chat_id=chat_id,
-                                reason="non-allowlisted")
+                                reason="non-allowlisted", notify=False)
             self.log(f"parked delivery to non-allowlisted chat {chat_id} ({rid})")
             return
         st = data.setdefault("_delivery", {"attempts": 0, "next_try": 0})

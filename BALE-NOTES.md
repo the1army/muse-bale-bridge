@@ -346,7 +346,7 @@ the webhook before the first getUpdates and drains the cloud queue.
 ## Versioning
 
 Semantic versioning: breaking change → major, new feature → minor,
-bug fix → patch. Current version: 1.7.1
+bug fix → patch. Current version: 1.7.2
 (`bridge/__init__.py: __version__`). Every update bumps the version
 by its importance and gets Persian notes in CHANGELOG.md (and a
 GitHub Release when the maintainer publishes one).

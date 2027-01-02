@@ -210,6 +210,42 @@ atomic_write(bad, {"chat_id": 999, "text": "spam"})
 daemon.deliver_file(bad, is_reply=False)
 check("non-allowlist parked", not bad.exists()
       and (daemon.queue.dir / "failed" / bad.name).exists() and not sent)
+# regression (live incident, 2027-01-02): an outbound record WITHOUT
+# chat_id was parked as non-allowlisted, then the notice sweep
+# defaulted the missing chat to the owner and sent a bogus
+# "your reply could not be sent" warning although the real reply
+# had already arrived. Missing/non-allowlisted destination parks
+# must stay internal: no user-facing notice, ever.
+sent.clear()
+no_chat = daemon.queue.dir / "outbound" / f"{uuid.uuid4()}.json"
+atomic_write(no_chat, {"text": "internal confirmation"})
+daemon.deliver_file(no_chat, is_reply=False)
+_no_chat_rec = load_json(daemon.queue.dir / "failed" / no_chat.name)
+check("outbound without chat_id parked silently, no warning",
+      not no_chat.exists() and not sent
+      and _no_chat_rec.get("_parked_reason") == "non-allowlisted"
+      and _no_chat_rec.get("_park_notified") is True
+      and _no_chat_rec.get("_park_notice", {}).get("state") == "notified"
+      and _no_chat_rec.get("_park_notice", {}).get("suppressed")
+      == "non-allowlisted")
+daemon.sweep_parked()
+check("outbound without chat_id: sweep still sends no warning",
+      not sent)
+# a pre-fix pending non-allowlisted record already in failed/ must
+# be suppressed by the sweep, not delivered to the owner
+sent.clear()
+_legacy_id = str(uuid.uuid4())
+atomic_write(daemon.queue.dir / "failed" / f"{_legacy_id}.json",
+             {"text": "internal confirmation",
+              "_parked_reason": "non-allowlisted",
+              "_park_notice": {"state": "pending", "chat_id": None,
+                               "partial": False, "attempts": 0,
+                               "next_try": 0}})
+daemon.sweep_parked()
+_legacy_rec = load_json(daemon.queue.dir / "failed" / f"{_legacy_id}.json")
+check("pre-fix pending non-allowlisted park suppressed by sweep",
+      not sent and _legacy_rec.get("_park_notified") is True
+      and _legacy_rec.get("_park_notice", {}).get("state") == "notified")
 # attachment guard
 outbox = TMP / "outbox"
 outbox.mkdir(exist_ok=True)

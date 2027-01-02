@@ -27,12 +27,14 @@ class FakeDB {
     if(sql.startsWith("UPDATE watchdog_state SET attempts=?")){if(this.wd.lease_owner!==a[5]||this.wd.generation!==a[6])return done(0);Object.assign(this.wd,{attempts:a[0],cooldown_until:a[1],last_trigger:a[2],pending_before:a[3],bypass_attempt_at:a[4]});return done(1);}
     if(sql.startsWith("UPDATE watchdog_state SET lease_until=0")){if(this.wd.lease_owner!==a[8])return done(0);Object.assign(this.wd,{lease_until:0,lease_owner:null,attempts:a[0],cooldown_until:a[1],last_trigger:a[2],last_result:a[3],pending_before:a[4],pending_after:a[5],last_check_at:a[6],last_pending:a[7]});return done(1);}
     if(sql==="SELECT v FROM meta WHERE k=?")return done(0,this.meta.has(a[0])?[{v:this.meta.get(a[0])}]:[]);
+    if(sql.startsWith("INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)")){if(this.meta.has(a[0]))return done(0);this.meta.set(a[0],String(a[1]));return done(1);}
+    if(sql.startsWith("UPDATE meta SET v=? WHERE k=? AND v=?")){if(this.meta.get(a[1])!==String(a[2]))return done(0);this.meta.set(a[1],String(a[0]));return done(1);}
     if(sql.startsWith("INSERT INTO meta")){this.meta.set(a[0],String(a[1]));return done(1);}
     if(sql==="DELETE FROM meta WHERE k=?")return done(this.meta.delete(a[0])?1:0);
     if(sql.startsWith("INSERT OR IGNORE INTO queue")){ if(this.failInsert) throw new Error("d1 down");
       if(this.queue.some(r=>r.update_id===a[0]))return done(0);
       this.queue.push({id:this.nextId++,update_id:a[0],message_id:a[1],chat_id:a[2],user_id:a[3],payload:a[4],ts:a[5],done:0,status_message_id:777});return done(1);}
-    if(sql.startsWith("SELECT done,status_message_id FROM queue")){const r=this.queue.find(x=>x.update_id===a[0]);return done(0,r?[{done:r.done,status_message_id:r.status_message_id}]:[]);}
+    if(sql.startsWith("SELECT done,status_message_id")){const r=this.queue.find(x=>x.update_id===a[0]);return done(0,r?[{done:r.done,status_message_id:r.status_message_id}]:[]);}
     if(sql.startsWith("SELECT COUNT(*) AS c FROM queue WHERE done=0"))return done(0,[{c:this.queue.filter(r=>!r.done).length}]);
     if(sql.startsWith("INSERT INTO visible_receipts")){this.receipts=this.receipts||new Map();const prev=this.receipts.get(a[0]);this.receipts.set(a[0],{update_id:a[0],chat_id:a[1],kind:a[2],state:prev&&prev.receipt_message_id&&!a[4]?prev.state:a[3],receipt_message_id:a[4]??(prev?prev.receipt_message_id:null),receipt_at:a[5]??(prev?prev.receipt_at:null),ts:a[6]});return done(1);}
     if(sql.startsWith("INSERT OR IGNORE INTO owner_codes")){this.codes=this.codes||new Map();if(this.codes.has(a[0]))return done(0);this.codes.set(a[0],{code:a[0],content_hash:a[1],first_update_id:a[2],state:a[3],ts:a[4]});return done(1);}

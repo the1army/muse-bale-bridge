@@ -812,10 +812,10 @@ check("thinking persisted to disk",
 dt2 = fresh_daemon("d-thinking")  # simulated restart, same base dir
 sent.clear()
 swept = dt2.sweep_thinking()
-check("sweep removes orphan, keeps live bubble",
+check("sweep removes orphan rid, shared bubble kept for live",
       swept == 1 and "rid-live" in dt2._thinking
       and "rid-orphan" not in dt2._thinking
-      and any(m == "deleteMessage" for m, _ in sent))
+      and not any(m == "deleteMessage" for m, _ in sent))
 
 # --- live status bubble: worker edits, auto-refresh, cancel, adoption -------
 from bridge.status import write_status
@@ -848,10 +848,11 @@ sent.clear()
 ds.handle_update({"update_id": 777, "message": {
     "chat": {"id": 111}, "from": {"id": 111}, "message_id": 50,
     "text": "سلام خواب"}}, status_message_id=555)
-adopted = [v for v in ds._thinking.values()
-           if v.get("message_id") == 555]
-check("sleep status bubble adopted, not resent",
-      len(adopted) == 1
+check("second request joins shared bubble, extra receipt deleted",
+      len(ds._thinking) == 2
+      and len({v.get("message_id") for v in ds._thinking.values()}) == 1
+      and any(m == "deleteMessage" and p.get("message_id") == 555
+              for m, p in sent)
       and not any(m == "sendMessage" and "پیامت رسید" in p.get("text", "")
                   for m, p in sent))
 # glass cancel: pending work cancelled locally, bubble deleted
@@ -1552,11 +1553,80 @@ check("creating claim fences second bubble",
       "rid-creating" not in ddup._thinking and not sent)
 ddup._status_creating.discard("rid-creating")
 sent.clear()
-ddup.send_thinking("rid-stable", 111)
-check("status creation uses stable per-rid idempotency key",
+ddup.send_thinking("rid-stable", 222)
+check("status creation uses stable per-chat generation key",
       any(m == "sendMessage"
-          and p.get("idempotency_key") == "status-bubble-rid-stable"
+          and str(p.get("idempotency_key", "")).startswith(
+              "status-bubble-chat-222-g")
           for m, p in sent))
+
+
+
+# Shared bubble: concurrent same chat 2/5/20 x30, separate chats,
+# clear only after last, restart reconciler, delete cap.
+import threading as _threading
+class SharedClient(MockClient):
+    def __init__(self):
+        self.lock = _threading.Lock(); self.next_mid = 5000; self.sends = 0
+    def send_message(self, chat_id, text, thread=None, reply_to=None,
+                     reply_markup=None, rich=False, idempotency_key=None):
+        time.sleep(0.002)
+        with self.lock:
+            self.sends += 1; mid = self.next_mid; self.next_mid += 1
+        sent.append(("sendMessage", {"chat_id": chat_id, "text": text,
+                                     "idempotency_key": idempotency_key}))
+        return {"ok": True, "result": {"message_id": mid}}
+_shared_ok = 0
+for _n in (2, 5, 20):
+    for _run in range(30):
+        _client = SharedClient()
+        _d = fresh_daemon(f"d-shared-{_n}-{_run}", client=_client)
+        _threads = [_threading.Thread(
+            target=_d.send_thinking, args=(f"rid-{k}", 111))
+            for k in range(_n)]
+        for _t in _threads: _t.start()
+        for _t in _threads: _t.join()
+        _mids = {v["message_id"] for v in _d._thinking.values()}
+        if _client.sends == 1 and len(_mids) == 1 \
+                and len(_d._thinking) == _n:
+            _shared_ok += 1
+        sent.clear()
+        for k in range(_n - 1):
+            _d.clear_thinking(f"rid-{k}")
+        _early_delete = any(m == "deleteMessage" for m, _ in sent)
+        _d.clear_thinking(f"rid-{_n - 1}")
+        _final_delete = sum(1 for m, _ in sent if m == "deleteMessage")
+        if _early_delete or _final_delete != 1:
+            _shared_ok -= 1
+check("shared bubble concurrent 2/5/20 x30 one create, last delete",
+      _shared_ok == 90)
+_dsep_client = SharedClient()
+_dsep = fresh_daemon("d-shared-separate", client=_dsep_client)
+_dsep.send_thinking("rid-a", 111); _dsep.send_thinking("rid-b", 222)
+check("separate chats separate bubbles",
+      _dsep_client.sends == 2
+      and _dsep._thinking["rid-a"]["message_id"]
+      != _dsep._thinking["rid-b"]["message_id"])
+# Restart reconciler: duplicate bubbles same chat coalesce to one.
+_drec = fresh_daemon("d-shared-restart", client=SharedClient())
+_drec._thinking = {
+    "r1": {"chat_id": 111, "message_id": 601, "created_at": time.time(),
+           "updated_at": time.time(), "base_text": "x", "text": "x"},
+    "r2": {"chat_id": 111, "message_id": 602, "created_at": time.time(),
+           "updated_at": time.time() + 1, "base_text": "y", "text": "y"}}
+_drec._save_thinking(); sent.clear()
+check("restart reconciler coalesces duplicate bubbles",
+      _drec._coalesce_shared_bubbles() == 1
+      and {v["message_id"] for v in _drec._thinking.values()} == {602})
+# Delete cap: attempts >=20 -> daily retry + alert flag once.
+_dcap = fresh_daemon("d-delete-cap", client=EditDeleteUncertainClient())
+_dcap._status_cleanup = [{"chat_id": 111, "message_id": 355,
+                          "attempts": 19, "next_try": 0}]
+_dcap.process_status_cleanup(now=1000, force=True)
+check("delete loop capped at 20 with daily backoff + alert",
+      _dcap._status_cleanup[0]["attempts"] == 20
+      and _dcap._status_cleanup[0]["next_try"] == 1000 + 86400
+      and _dcap._status_cleanup[0].get("alerted") is True)
 
 
 print(f"ALL PASS ({PASS} checks)")

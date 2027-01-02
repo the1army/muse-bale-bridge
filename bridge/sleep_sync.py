@@ -200,7 +200,8 @@ class SleepWorkerClient:
         return self.request("GET", "/health")
 
     def heartbeat(self, unanswered_claimed: int = 0, last_usage=None,
-                  relay: bool = False, arm_webhook: bool = False):
+                  relay: bool = False, arm_webhook: bool = False,
+                  shared_bubbles=None):
         # relay:true keeps the webhook armed permanently (full relay
         # mode); relay:false is direct mode and reclaims polling.
         # Always sent, so flipping the config flag and restarting is
@@ -216,6 +217,8 @@ class SleepWorkerClient:
             payload["last_usage"] = {
                 "text": str(last_usage["text"])[:1000],
                 "ts": int(last_usage.get("ts") or 0)}
+        if isinstance(shared_bubbles, list):
+            payload["shared_bubbles"] = shared_bubbles[:20]
         return self.request("POST", "/heartbeat", payload)
 
     def fetch_queue(self, after_update_id: int = 0, limit: int = 50):
@@ -359,6 +362,7 @@ class SleepSyncThread(threading.Thread):
 
     def __init__(self, cfg: Config, handle_update, *, log,
                  unanswered_claimed=lambda: 0, last_usage=lambda: None,
+                 shared_bubbles=lambda: [],
                  client=None,
                  drained: DrainedIds | None = None,
                  relay: bool = False, drain_enabled: bool = True):
@@ -368,6 +372,7 @@ class SleepSyncThread(threading.Thread):
         self.log = log
         self.unanswered_claimed = unanswered_claimed
         self.last_usage = last_usage
+        self.shared_bubbles = shared_bubbles
         self.client = client or SleepWorkerClient(cfg)
         self.drained = drained or DrainedIds(cfg.queue_path)
         # Relay mode: delivery is the WebSocket push, so this thread
@@ -387,9 +392,13 @@ class SleepSyncThread(threading.Thread):
                 usage = self.last_usage()
             except Exception:
                 usage = None
+            try:
+                bubbles = self.shared_bubbles()
+            except Exception:
+                bubbles = []
             result["heartbeat"] = self.client.heartbeat(
                 self.unanswered_claimed(), last_usage=usage,
-                relay=self.relay)
+                relay=self.relay, shared_bubbles=bubbles)
         except Exception as e:
             self.log(f"sleep heartbeat failed: {scrub(str(e))[:160]}")
             result["heartbeat_error"] = True

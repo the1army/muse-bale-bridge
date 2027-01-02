@@ -301,6 +301,15 @@ class Daemon:
         # One in-flight bubble creation per request: Worker receipt
         # adoption and daemon stage creation must not race into two.
         self._status_creating: set[str] = set()
+        # One shared visible bubble per chat: a per-chat re-entrant
+        # lock serializes creation/adoption/edit/clear so concurrent
+        # requests join the same bubble instead of racing into two.
+        self._status_chat_locks: dict[int, threading.RLock] = {}
+        self._status_chat_locks_guard = threading.Lock()
+        self._status_shared_path = self.base / "status_shared.json"
+        _shared = load_json(self._status_shared_path, {})
+        self._status_shared: dict[str, dict] = _shared \
+            if isinstance(_shared, dict) else {}
         self._last_status_sweep = 0.0
         # Terminal parked records already seen, keyed by path +
         # (mtime_ns, size): sweep scans past them without re-reading,
@@ -573,6 +582,107 @@ class Daemon:
             return False
         return message_id is None or info.get("message_id") == message_id
 
+    def _status_chat_lock(self, chat_id) -> threading.RLock:
+        key = chat_id if isinstance(chat_id, int) else -1
+        with self._status_chat_locks_guard:
+            return self._status_chat_locks.setdefault(
+                key, threading.RLock())
+
+    def _shared_status_info(self, chat_id, exclude_rid=None):
+        """Live bubble already visible in this chat, if any."""
+        with self._thinking_lock:
+            for other_rid, info in self._thinking.items():
+                if other_rid == exclude_rid or not isinstance(info, dict):
+                    continue
+                if info.get("chat_id") == chat_id \
+                        and info.get("message_id") \
+                        and other_rid not in self._status_finished:
+                    return other_rid, dict(info)
+        return None, None
+
+    def _sync_shared_status(self, chat_id, old_mid, new_mid, **fields):
+        """Retarget/sync every rid sharing one chat bubble."""
+        with self._thinking_lock:
+            changed = False
+            for info in self._thinking.values():
+                if isinstance(info, dict) \
+                        and info.get("chat_id") == chat_id \
+                        and info.get("message_id") in (old_mid, new_mid):
+                    info["message_id"] = new_mid
+                    info.update(fields)
+                    changed = True
+            if changed:
+                self._save_thinking()
+            return changed
+
+    def _save_status_shared(self):
+        try:
+            atomic_write(self._status_shared_path, self._status_shared)
+        except OSError:
+            pass
+
+    def _shared_generation(self, chat_id) -> int:
+        st = self._status_shared.get(str(chat_id)) or {}
+        gen = int(st.get("generation") or 0)
+        return gen + 1 if st.get("state") in ("closing", "closed") else max(gen, 1)
+
+    def _record_shared(self, chat_id, state, message_id=None, seq=None):
+        key = str(chat_id)
+        st = dict(self._status_shared.get(key) or {})
+        if state == "active" and st.get("state") in ("closing", "closed"):
+            st["generation"] = int(st.get("generation") or 0) + 1
+        st.setdefault("generation", 1)
+        st["state"] = state
+        if message_id is not None:
+            st["message_id"] = message_id
+        if seq is not None:
+            st["seq"] = seq
+        st["updated_at"] = time.time()
+        self._status_shared[key] = st
+        self._save_status_shared()
+        return int(st["generation"])
+
+    def shared_bubbles_payload(self):
+        groups = {}
+        with self._thinking_lock:
+            for rid, info in self._thinking.items():
+                if not isinstance(info, dict) or not info.get("message_id"):
+                    continue
+                key = (info.get("chat_id"), info.get("message_id"))
+                g = groups.setdefault(key, {
+                    "chat_id": info.get("chat_id"),
+                    "message_id": info.get("message_id"),
+                    "generation": int(info.get("generation") or 1),
+                    "seq": int(info.get("seq") or 0), "active": []})
+                g["active"].append(rid)
+                g["seq"] = max(g["seq"], int(info.get("seq") or 0))
+        return list(groups.values())
+
+    def _coalesce_shared_bubbles(self) -> int:
+        """Restart reconciler: one bubble per chat; extras cleaned."""
+        by_chat = {}
+        with self._thinking_lock:
+            for rid, info in self._thinking.items():
+                if isinstance(info, dict) and info.get("message_id"):
+                    by_chat.setdefault(info.get("chat_id"), []).append((rid, info))
+        extras = 0
+        for chat_id, rows in by_chat.items():
+            mids = {info["message_id"] for _, info in rows}
+            if len(mids) <= 1:
+                continue
+            keep = max(rows, key=lambda x: x[1].get("updated_at") or 0)[1]
+            for rid, info in rows:
+                if info["message_id"] != keep["message_id"]:
+                    self.enqueue_status_cleanup(chat_id, info["message_id"], rid)
+                    extras += 1
+            self._sync_shared_status(chat_id, keep["message_id"],
+                                     keep["message_id"])
+            with self._thinking_lock:
+                for _, info in rows:
+                    info["message_id"] = keep["message_id"]
+                self._save_thinking()
+        return extras
+
     def _save_status_cleanup(self) -> bool:
         try:
             atomic_write(self._status_cleanup_path, self._status_cleanup)
@@ -655,6 +765,11 @@ class Daemon:
                         or now >= float(e.get("next_try") or 0))]
         done = 0
         for entry in due:
+            _rid, _active = self._shared_status_info(
+                entry["chat_id"], entry.get("rid"))
+            if _active is not None \
+                    and _active.get("message_id") == entry["message_id"]:
+                continue  # ABA fence: bubble reused by live request
             if self._delete_status_once(entry["chat_id"],
                                         entry["message_id"]):
                 with self._thinking_lock:
@@ -671,8 +786,18 @@ class Daemon:
                         if (e["chat_id"], e["message_id"]) == \
                                 (entry["chat_id"], entry["message_id"]):
                             e["attempts"] = attempts
-                            e["next_try"] = now + min(
-                                5 * (2 ** min(attempts, 6)), 300)
+                            if attempts >= 20:
+                                e["next_try"] = now + 86400
+                                if not e.get("alerted"):
+                                    e["alerted"] = True
+                                    self.log(
+                                        "status delete capped after 20 "
+                                        f"attempts chat={entry['chat_id']} "
+                                        f"msg={entry['message_id']}; "
+                                        "daily retry, bubble may remain")
+                            else:
+                                e["next_try"] = now + min(
+                                    5 * (2 ** min(attempts, 6)), 300)
                     self._save_status_cleanup()
         return done
 
@@ -681,8 +806,10 @@ class Daemon:
         """Send one status bubble with a stable relay key per request
         (or per replaced bubble), so a lost relay response returns
         the first bubble id instead of creating a second bubble."""
-        key = (f"status-bubble-{rid}" if replace_of is None
-               else f"status-bubble-{rid}-replace-{replace_of}")
+        _gen = self._shared_generation(chat_id)
+        key = (f"status-bubble-chat-{chat_id}-g{_gen}"
+               if replace_of is None else
+               f"status-bubble-chat-{chat_id}-g{_gen}-replace-{replace_of}")
         kwargs = {"thread": thread, "reply_markup": STATUS_CANCEL}
         try:
             params = inspect.signature(
@@ -758,9 +885,17 @@ class Daemon:
     def send_thinking(self, rid: str, chat_id: int, thread=None,
                       text: str | None = None,
                       status_message_id: int | None = None) -> None:
+        with self._status_chat_lock(chat_id):
+            self._send_thinking_locked(
+                rid, chat_id, thread=thread, text=text,
+                status_message_id=status_message_id)
+
+    def _send_thinking_locked(self, rid: str, chat_id: int, thread=None,
+                              text: str | None = None,
+                              status_message_id: int | None = None) -> None:
         """Send (or adopt the sleep worker's) live status bubble.
 
-        One bubble per request: batching and redelivery dedupe on rid.
+        One shared bubble per chat across concurrent requests.
         ``text`` overrides the initial text (worker progress creating a
         bubble on demand); ``status_message_id`` adopts a bubble the
         sleep worker already sent while asleep, so the user sees
@@ -774,6 +909,41 @@ class Daemon:
         if status_message_id is None \
                 and self._inflight_status_message_id is not None:
             status_message_id = self._inflight_status_message_id
+        _shared_rid, _shared = self._shared_status_info(chat_id, rid)
+        if _shared is not None:
+            if self._status_is_finished(rid) \
+                    or self.queue.is_cancelled(rid) \
+                    or self._status_is_delivering(rid):
+                if status_message_id is not None \
+                        and status_message_id != _shared["message_id"]:
+                    self.enqueue_status_cleanup(
+                        chat_id, status_message_id, rid)
+                return
+            if status_message_id is not None:
+                self._inflight_status_consumed = True
+                if status_message_id != _shared["message_id"]:
+                    # Worker created a second receipt before seeing
+                    # the shared bubble: remove only that extra.
+                    self.enqueue_status_cleanup(
+                        chat_id, status_message_id, rid)
+            now = time.time()
+            with self._thinking_lock:
+                self._thinking[rid] = {
+                    "chat_id": chat_id,
+                    "message_id": _shared["message_id"],
+                    "created_at": _shared.get("created_at", now),
+                    "updated_at": _shared.get("updated_at", now),
+                    "base_text": _shared.get("base_text")
+                        or initial or self.cfg.thinking_text,
+                    "text": _shared.get("text")
+                        or initial or self.cfg.thinking_text,
+                    "custom": bool(_shared.get("custom")),
+                    "generation": int(_shared.get("generation") or 1),
+                    "seq": int(_shared.get("seq") or 0)}
+                self._save_thinking()
+            if text:
+                self.update_status(rid, text)
+            return
         if status_message_id is not None:
             self._inflight_status_consumed = True
             if self._status_is_finished(rid) \
@@ -788,8 +958,11 @@ class Daemon:
                     "created_at": now, "updated_at": now,
                     "base_text": initial or self.cfg.thinking_text,
                     "text": initial or self.cfg.thinking_text,
-                    "custom": bool(text)}
+                    "custom": bool(text),
+                    "generation": self._shared_generation(chat_id),
+                    "seq": 0}
                 self._save_thinking()
+            self._record_shared(chat_id, "active", status_message_id, 0)
             if text:
                 self.update_status(rid, text)
             return
@@ -829,12 +1002,24 @@ class Daemon:
                         "message_id": new_mid,
                         "created_at": now, "updated_at": now,
                         "base_text": initial, "text": initial,
-                        "custom": bool(text)}
+                        "custom": bool(text),
+                        "generation": self._shared_generation(chat_id),
+                        "seq": 0}
                     self._save_thinking()
+                    self._record_shared(chat_id, "active", new_mid, 0)
             if orphan is not None:
                 self.enqueue_status_cleanup(chat_id, orphan, rid)
 
     def update_status(self, rid: str, text: str) -> bool:
+        with self._thinking_lock:
+            _chat = (self._thinking.get(rid) or {}).get("chat_id")
+        if not isinstance(_chat, int):
+            _req = load_json(self.queue.request_path(rid), {})
+            _chat = _req.get("chat_id") if isinstance(_req, dict) else None
+        with self._status_chat_lock(_chat):
+            return self._update_status_locked(rid, text)
+
+    def _update_status_locked(self, rid: str, text: str) -> bool:
         """Worker progress: edit the live bubble to the current stage.
 
         Creates the bubble if none is live (e.g. thinking_text empty
@@ -879,6 +1064,14 @@ class Daemon:
                     message_id=info["message_id"], base_text=text, text=text,
                     custom=True, updated_at=now)
                 self._save_thinking()
+        if live:
+            _seq = int(info.get("seq") or 0) + 1
+            self._sync_shared_status(
+                info["chat_id"], old_mid, info["message_id"],
+                base_text=text, text=text, custom=True, updated_at=now,
+                seq=_seq)
+            self._record_shared(info["chat_id"], "active",
+                                info["message_id"], _seq)
         if not live:
             # Delivered/cancelled while editing: a replacement
             # bubble created in that window is an orphan — delete
@@ -892,7 +1085,25 @@ class Daemon:
         """Consume queue/status/<rid>.json progress files (worker ->
         bubble). Invalid/orphan files are dropped, never wedging."""
         n = 0
-        for path in self.queue.pending_status():
+        _paths = self.queue.pending_status()
+        _last_by_chat = {}
+        for _path in _paths:
+            _info = self._thinking.get(_path.stem) or {}
+            _chat = _info.get("chat_id")
+            if not isinstance(_chat, int):
+                _req = load_json(self.queue.request_path(_path.stem), {})
+                _chat = _req.get("chat_id") if isinstance(_req, dict) else None
+            if isinstance(_chat, int):
+                _last_by_chat[_chat] = _path  # coalesce: latest stage wins
+        for path in _paths:
+            _info = self._thinking.get(path.stem) or {}
+            _chat = _info.get("chat_id")
+            if isinstance(_chat, int) and _last_by_chat.get(_chat) != path:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
             rid = path.stem
             if self._status_is_delivering(rid):
                 continue  # keep the file; ACTIVE again if delivery fails
@@ -936,9 +1147,14 @@ class Daemon:
         with self._thinking_lock:
             items = [(rid, dict(info)) for rid, info
                      in self._thinking.items()]
+        _seen_bubbles = set()
         for rid, info in items:
             if not info.get("message_id"):
                 continue
+            _bubble = (info.get("chat_id"), info.get("message_id"))
+            if _bubble in _seen_bubbles:
+                continue  # shared bubble: refresh once per chat
+            _seen_bubbles.add(_bubble)
             info = self._normalize_thinking(info)
             created = info["created_at"]
             updated = info["updated_at"]
@@ -979,6 +1195,9 @@ class Daemon:
                             created_at=created, updated_at=now)
                         self._save_thinking()
                 if live:
+                    self._sync_shared_status(
+                        info["chat_id"], old_mid, new_mid,
+                        text=shown, updated_at=now)
                     n += 1
                 elif new_mid != old_mid:
                     self.enqueue_status_cleanup(
@@ -1017,6 +1236,14 @@ class Daemon:
             if info is not None:
                 self._save_thinking()
         if info and info.get("message_id"):
+            _other_rid, _other = self._shared_status_info(
+                info["chat_id"], rid)
+            if _other is not None \
+                    and _other.get("message_id") == info["message_id"]:
+                return  # shared bubble stays for remaining requests
+            self._record_shared(info["chat_id"], "closing",
+                                info["message_id"],
+                                int(info.get("seq") or 0))
             # Persistent + retried until confirmed gone; a failed
             # delete no longer loses the bubble id.
             self.enqueue_status_cleanup(
@@ -1031,6 +1258,15 @@ class Daemon:
             if info is not None:
                 self._save_thinking()
         if info and info.get("message_id"):
+            _other_rid, _other = self._shared_status_info(
+                info["chat_id"], rid)
+            if _other is not None \
+                    and _other.get("message_id") == info["message_id"]:
+                # Remaining requests still own the shared bubble;
+                # report this failure separately, never overwrite it.
+                self.send_text(info["chat_id"], text,
+                               reply_markup=REPLY_BUTTONS)
+                return
             edit = getattr(self.client, "edit_message_text", None)
             r = edit(info["chat_id"], info["message_id"], text) \
                 if edit is not None else self.client.call(
@@ -1048,6 +1284,7 @@ class Daemon:
         """Startup/periodic sweep: bubbles whose request is gone,
         cancelled or parked are removed or turned into the reason;
         bubbles for live requests are kept."""
+        self._coalesce_shared_bubbles()
         self.process_status_cleanup(force=True)
         n = 0
         with self._thinking_lock:
@@ -2574,27 +2811,27 @@ class Daemon:
                 state["sent_text_chunks"] = n
                 persist()
 
-            # Attempt-scoped idempotency key: the Worker stores an
-            # ambiguous Worker->Bale failure (description "bale")
-            # under the key and replays it forever, so reusing one
-            # key across delivery attempts meant every retry
-            # returned the stored failure without ever re-asking
-            # Bale, and the reply was parked after 8 replays while
-            # the park notice (a fresh key) got through. A fresh
-            # key per delivery attempt makes each retry a real
-            # re-attempt; retries within one attempt still share a
-            # key, so a lost daemon<->Worker response cannot
-            # duplicate the send.
+            # Logical delivery ledger: one stable key per reply.
+            # The Worker claim is the one-winner ledger; definitive
+            # not-sent (4xx/429) releases it, ambiguous outcomes stay
+            # locked under the same key and are never resent with a
+            # fresh key (that could duplicate an accepted reply).
+            _ledger = state.setdefault("delivery_ledger", {})
+            _ledger["text"] = {"state": "sending",
+                               "key": f"deliver-{rid}-text",
+                               "updated_at": time.time()}
+            persist()
             if not self.send_text(
                     chat_id, text, thread, reply_to,
                     reply_markup=markup or None, rich=rich,
                     start_chunk=state.get("sent_text_chunks", 0),
                     on_chunk=on_chunk,
-                    idempotency_key=(
-                        f"deliver-{rid}-text"
-                        f"-a{state.get('attempts', 0)}")):
+                    idempotency_key=f"deliver-{rid}-text"):
                 raise RuntimeError("sendMessage failed")
             state["sent_text"] = True
+            state.setdefault("delivery_ledger", {})["text"] = {
+                "state": "sent", "key": f"deliver-{rid}-text",
+                "updated_at": time.time()}
             persist()
 
         if edit_id is not None:
@@ -2645,15 +2882,12 @@ class Daemon:
                 try:
                     r = self.client.call(
                         method, payload, timeout=30,
-                        idempotency_key=(f"deliver-{rid}-att-{i}"
-                                         f"-a{state.get('attempts', 0)}"))
+                        idempotency_key=f"deliver-{rid}-att-{i}")
                 except TypeError:
                     r = self.client.call(method, payload, timeout=30)
             else:
                 p = validated[i]
-                kwargs = {"idempotency_key": (
-                    f"deliver-{rid}-att-{i}"
-                    f"-a{state.get('attempts', 0)}")}
+                kwargs = {"idempotency_key": f"deliver-{rid}-att-{i}"}
                 if markup is not None:
                     kwargs["reply_markup"] = markup
                     markup = None
@@ -2852,6 +3086,7 @@ class Daemon:
                 unanswered_claimed=lambda: self.queue.active_claims(
                     self.cfg.claim_lease_seconds),
                 last_usage=self.last_usage_payload,
+                shared_bubbles=self.shared_bubbles_payload,
                 drained=self._sleep_drained,
                 relay=self.cfg.relay_enabled,
                 drain_enabled=not self.cfg.relay_enabled)
@@ -2862,6 +3097,7 @@ class Daemon:
                         self.queue.active_claims(
                             self.cfg.claim_lease_seconds),
                         last_usage=self.last_usage_payload(),
+                        shared_bubbles=self.shared_bubbles_payload(),
                         relay=self.cfg.relay_enabled,
                         arm_webhook=self.cfg.relay_enabled)
                     self._startup_hb = hb if isinstance(hb, dict) else {}

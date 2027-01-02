@@ -911,9 +911,11 @@ async function handleLocalCommand(env, msg, cmd, now, opts = {}) {
       "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? "
       + "AND message_id<? AND status_message_id IS NOT NULL"
     ).bind(chatId, Number(msg.message_id) || 0).all().catch(() => null);
-    for (const r of (bubbles && bubbles.results) || []) {
-      await deleteStatusBubble(env, chatId, r.status_message_id, now);
+    for (const mid of new Set(((bubbles && bubbles.results) || [])
+        .map((r) => r.status_message_id))) {
+      await deleteStatusBubble(env, chatId, mid, now);
     }
+    await closeSharedBubble(env, chatId, now).catch(() => {});
     const doomed = await env.DB.prepare(
       "SELECT update_id FROM queue WHERE done=0 AND chat_id=? "
       + "AND message_id<?"
@@ -1185,43 +1187,59 @@ export async function recordVisibleReceipt(env, rec) {
   return out;
 }
 
-// Atomic status-bubble claim: exactly one concurrent delivery of an
-// update may send the bubble. The claim is a CAS on the queue row
-// (status_message_id IS NULL + no live claim) taken BEFORE sending;
-// the winner stores the bubble id under its claim token, a failed
-// send releases the claim so redelivery/cron retries, and a holder
-// that dies mid-send leaves an expiring claim cron reclaims. The
-// loser records an explicit bubble_claim_pending receipt row; the
-// winner's sent/failed row then replaces it.
-export async function claimAndSendBubble(env, upd, chatId, now, kind) {
-  if (!visibleReceiptsEnabled(env)) {
-    // Legacy path (gate off): send if no bubble id stored yet.
-    const row = await env.DB.prepare(
-      "SELECT done,status_message_id FROM queue WHERE update_id=?"
-    ).bind(upd.update_id).first().catch(() => null);
-    if (!row || row.done) {
-      return { statusMessageId: null,
-               receipt: await recordVisibleReceipt(env, {
-                 update_id: upd.update_id, chat_id: chatId, kind,
-                 state: "duplicate_no_second",
-                 receipt_message_id: null, receipt_at: now }) };
-    }
-    let mid = row.status_message_id || null;
-    if (!mid) {
-      mid = await sendStatusBubble(env, chatId);
-      if (mid) {
-        await env.DB.prepare(
-          "UPDATE queue SET status_message_id=? WHERE update_id=? "
-          + "AND status_message_id IS NULL"
-        ).bind(mid, upd.update_id).run().catch(() => {});
-      }
-    }
-    return { statusMessageId: mid,
-             receipt: await recordVisibleReceipt(env, {
-               update_id: upd.update_id, chat_id: chatId, kind,
-               state: mid ? "sent" : "failed",
-               receipt_message_id: mid, receipt_at: now }) };
+// Shared status bubble per chat: durable generation + active update
+// set in meta, CAS-updated. Exactly one creator per chat/generation;
+// concurrent requests join the same message_id, duplicate receipts
+// never add a second refcount, and a closing tombstone fences ABA
+// reuse. Creating-uncertain (claim expired, no message id) never
+// sends a second bubble; it is recorded explicitly instead.
+function sharedBubbleKey(chatId) { return "shared_bubble:" + chatId; }
+async function readSharedBubble(env, chatId) {
+  const raw = await getMeta(env, sharedBubbleKey(chatId));
+  if (!raw) return { raw: null, state: null };
+  try { return { raw, state: JSON.parse(raw) }; }
+  catch (e) { return { raw, state: null }; }
+}
+async function casSharedBubble(env, chatId, oldRaw, state) {
+  const raw = JSON.stringify(state);
+  const res = oldRaw === null
+    ? await env.DB.prepare(
+        "INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)")
+        .bind(sharedBubbleKey(chatId), raw).run().catch(() => null)
+    : await env.DB.prepare(
+        "UPDATE meta SET v=? WHERE k=? AND v=?")
+        .bind(raw, sharedBubbleKey(chatId), oldRaw).run().catch(() => null);
+  return !!(res && res.meta && res.meta.changes);
+}
+async function joinSharedBubble(env, chatId, updateId, mid, now) {
+  for (let i = 0; i < 5; i++) {
+    const { raw, state } = await readSharedBubble(env, chatId);
+    const active = new Set((state && state.active) || []);
+    active.add(updateId);
+    const next = { generation: (state && state.generation) || 1,
+      state: "active", message_id: mid, active: [...active],
+      claim: null, claim_until: null, lease_until: now + 180,
+      seq: (state && state.seq) || 0, updated_at: now };
+    if (state && state.message_id === mid
+        && (state.active || []).includes(updateId)) return true;
+    if (await casSharedBubble(env, chatId, raw, next)) return true;
   }
+  return false;
+}
+export async function closeSharedBubble(env, chatId, now) {
+  for (let i = 0; i < 5; i++) {
+    const { raw, state } = await readSharedBubble(env, chatId);
+    if (!state || state.state === "closing") return true;
+    const next = { ...state, state: "closing", active: [],
+      claim: null, claim_until: null, lease_until: null,
+      updated_at: now };
+    if (await casSharedBubble(env, chatId, raw, next)) return true;
+  }
+  return false;
+}
+
+export async function claimAndSendBubble(env, upd, chatId, now, kind) {
+  const gated = visibleReceiptsEnabled(env);
   const row = await env.DB.prepare(
     "SELECT done,status_message_id,bubble_claim,bubble_claim_until "
     + "FROM queue WHERE update_id=?"
@@ -1234,6 +1252,8 @@ export async function claimAndSendBubble(env, upd, chatId, now, kind) {
                receipt_message_id: null, receipt_at: now }) };
   }
   if (row.status_message_id) {
+    await joinSharedBubble(env, chatId, upd.update_id,
+                           row.status_message_id, now).catch(() => {});
     return { statusMessageId: row.status_message_id,
              receipt: await recordVisibleReceipt(env, {
                update_id: upd.update_id, chat_id: chatId, kind,
@@ -1241,15 +1261,104 @@ export async function claimAndSendBubble(env, upd, chatId, now, kind) {
                receipt_message_id: row.status_message_id,
                receipt_at: now }) };
   }
+  // Join an already-visible shared bubble: another undone queue row,
+  // a fresh shared lease, or a fresh daemon heartbeat report.
+  let sharedMid = null;
+  const other = await env.DB.prepare(
+    "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? "
+    + "AND update_id<>? AND status_message_id IS NOT NULL "
+    + "ORDER BY update_id LIMIT 1"
+  ).bind(chatId, upd.update_id).first().catch(() => null);
+  if (other && other.status_message_id) sharedMid = other.status_message_id;
+  if (!sharedMid) {
+    const { state } = await readSharedBubble(env, chatId);
+    if (state && state.state === "active" && state.message_id
+        && (state.lease_until || 0) > now) sharedMid = state.message_id;
+  }
+  if (!sharedMid) {
+    try {
+      const raw = await getMeta(env, "daemon_shared_bubbles");
+      const report = raw ? JSON.parse(raw) : null;
+      if (report && now - (report.ts || 0) <= 45) {
+        const hit = (report.bubbles || []).find(
+          (b) => b.chat_id === chatId && b.message_id);
+        if (hit) sharedMid = hit.message_id;
+      }
+    } catch (e) { /* fall through to claim */ }
+  }
+  if (sharedMid) {
+    await env.DB.prepare(
+      "UPDATE queue SET status_message_id=? WHERE update_id=? "
+      + "AND status_message_id IS NULL"
+    ).bind(sharedMid, upd.update_id).run().catch(() => {});
+    await joinSharedBubble(env, chatId, upd.update_id, sharedMid, now)
+      .catch(() => {});
+    return { statusMessageId: sharedMid, shared: true,
+             receipt: await recordVisibleReceipt(env, {
+               update_id: upd.update_id, chat_id: chatId, kind,
+               state: "sent", receipt_message_id: sharedMid,
+               receipt_at: now }) };
+  }
+  // Claim creation for this chat/generation (CAS on meta), plus the
+  // per-update claim when receipts are gated on.
   const token = "bub-" + now + "-"
     + Math.random().toString(36).slice(2, 12);
-  const claim = await env.DB.prepare(
-    "UPDATE queue SET bubble_claim=?, bubble_claim_until=? "
-    + "WHERE update_id=? AND done=0 AND status_message_id IS NULL "
-    + "AND (bubble_claim IS NULL OR bubble_claim_until<=?)"
-  ).bind(token, now + BUBBLE_CLAIM_SECS, upd.update_id, now).run()
-    .catch(() => null);
-  if (!claim || !(claim.meta && claim.meta.changes)) {
+  let generation = 1, claimed = false;
+  for (let i = 0; i < 5 && !claimed; i++) {
+    const { raw, state } = await readSharedBubble(env, chatId);
+    if (state && state.state === "creating") {
+      if ((state.claim_until || 0) > now) {
+        // Different concurrent request: wait bounded for the one
+        // creator, then join its bubble (no second create).
+        if (!(state.active || []).includes(upd.update_id)) {
+          for (let w = 0; w < 80; w++) {
+            await new Promise((res) => setTimeout(res, 25));
+            const cur = (await readSharedBubble(env, chatId)).state;
+            if (cur && cur.state === "active" && cur.message_id) {
+              await env.DB.prepare(
+                "UPDATE queue SET status_message_id=? WHERE update_id=? "
+                + "AND status_message_id IS NULL")
+                .bind(cur.message_id, upd.update_id).run()
+                .catch(() => {});
+              await joinSharedBubble(env, chatId, upd.update_id,
+                                     cur.message_id, now).catch(() => {});
+              return { statusMessageId: cur.message_id, shared: true,
+                       receipt: await recordVisibleReceipt(env, {
+                         update_id: upd.update_id, chat_id: chatId, kind,
+                         state: "sent",
+                         receipt_message_id: cur.message_id,
+                         receipt_at: now }) };
+            }
+            if (!cur || cur.state !== "creating") break;
+          }
+        }
+        await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
+        return { statusMessageId: null, claimedByOther: true,
+                 receipt: await recordVisibleReceipt(env, {
+                   update_id: upd.update_id, chat_id: chatId, kind,
+                   state: "bubble_claim_pending",
+                   receipt_message_id: null, receipt_at: now }) };
+      }
+      // Expired creating claim with no message id: the first send
+      // may have landed. Never send a second; record uncertain.
+      await bumpCounter(env, "bubble_creating_uncertain").catch(() => {});
+      return { statusMessageId: null, uncertain: true,
+               receipt: await recordVisibleReceipt(env, {
+                 update_id: upd.update_id, chat_id: chatId, kind,
+                 state: "bubble_creating_uncertain",
+                 receipt_message_id: null, receipt_at: now }) };
+    }
+    generation = state
+      ? (state.state === "closing" || state.state === "closed"
+          ? (state.generation || 0) + 1 : (state.generation || 1))
+      : 1;
+    claimed = await casSharedBubble(env, chatId, raw, {
+      generation, state: "creating", message_id: null,
+      active: [upd.update_id], claim: token,
+      claim_until: now + BUBBLE_CLAIM_SECS, lease_until: null,
+      seq: 0, updated_at: now });
+  }
+  if (!claimed) {
     await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
     return { statusMessageId: null, claimedByOther: true,
              receipt: await recordVisibleReceipt(env, {
@@ -1257,23 +1366,63 @@ export async function claimAndSendBubble(env, upd, chatId, now, kind) {
                state: "bubble_claim_pending",
                receipt_message_id: null, receipt_at: now }) };
   }
+  if (gated) {
+    const claim = await env.DB.prepare(
+      "UPDATE queue SET bubble_claim=?, bubble_claim_until=? "
+      + "WHERE update_id=? AND done=0 AND status_message_id IS NULL "
+      + "AND (bubble_claim IS NULL OR bubble_claim_until<=?)"
+    ).bind(token, now + BUBBLE_CLAIM_SECS, upd.update_id, now).run()
+      .catch(() => null);
+    if (!claim || !(claim.meta && claim.meta.changes)) {
+      // Same update already claimed elsewhere: release chat claim
+      // only if it is still ours, then pending (winner records sent).
+      const { raw, state } = await readSharedBubble(env, chatId);
+      if (state && state.claim === token) {
+        await casSharedBubble(env, chatId, raw, {
+          ...state, state: "idle", claim: null, claim_until: null,
+          active: [], updated_at: now }).catch(() => {});
+      }
+      await bumpCounter(env, "visible_receipt_fallback").catch(() => {});
+      return { statusMessageId: null, claimedByOther: true,
+               receipt: await recordVisibleReceipt(env, {
+                 update_id: upd.update_id, chat_id: chatId, kind,
+                 state: "bubble_claim_pending",
+                 receipt_message_id: null, receipt_at: now }) };
+    }
+  }
   const mid = await sendStatusBubble(env, chatId).catch(() => null);
   if (mid) {
-    const stored = await env.DB.prepare(
-      "UPDATE queue SET status_message_id=?, bubble_claim=NULL, "
-      + "bubble_claim_until=NULL WHERE update_id=? AND bubble_claim=?"
-    ).bind(mid, upd.update_id, token).run().catch(() => null);
+    const stored = gated
+      ? await env.DB.prepare(
+          "UPDATE queue SET status_message_id=?, bubble_claim=NULL, "
+          + "bubble_claim_until=NULL WHERE update_id=? AND bubble_claim=?")
+          .bind(mid, upd.update_id, token).run().catch(() => null)
+      : await env.DB.prepare(
+          "UPDATE queue SET status_message_id=? WHERE update_id=? "
+          + "AND status_message_id IS NULL")
+          .bind(mid, upd.update_id).run().catch(() => null);
     if (!stored || !(stored.meta && stored.meta.changes)) {
-      // Row cancelled or claim stolen after expiry while sending:
-      // this bubble is an orphan, delete it instead of leaving a
-      // second hanging bubble.
       await deleteStatusBubble(env, chatId, mid, now).catch(() => {});
       await bumpCounter(env, "bubble_orphan_deleted").catch(() => {});
+      const { raw, state } = await readSharedBubble(env, chatId);
+      if (state && state.claim === token) {
+        await casSharedBubble(env, chatId, raw, {
+          ...state, state: "closing", active: [], claim: null,
+          claim_until: null, updated_at: now }).catch(() => {});
+      }
       return { statusMessageId: null, orphanDeleted: true,
                receipt: await recordVisibleReceipt(env, {
                  update_id: upd.update_id, chat_id: chatId, kind,
                  state: "duplicate_no_second",
                  receipt_message_id: null, receipt_at: now }) };
+    }
+    const { raw, state } = await readSharedBubble(env, chatId);
+    if (state && state.claim === token) {
+      await casSharedBubble(env, chatId, raw, {
+        generation, state: "active", message_id: mid,
+        active: [upd.update_id], claim: null, claim_until: null,
+        lease_until: now + 180, seq: 0, updated_at: now })
+        .catch(() => {});
     }
     return { statusMessageId: mid,
              receipt: await recordVisibleReceipt(env, {
@@ -1281,10 +1430,18 @@ export async function claimAndSendBubble(env, upd, chatId, now, kind) {
                state: "sent", receipt_message_id: mid,
                receipt_at: now }) };
   }
-  await env.DB.prepare(
-    "UPDATE queue SET bubble_claim=NULL, bubble_claim_until=NULL "
-    + "WHERE update_id=? AND bubble_claim=?"
-  ).bind(upd.update_id, token).run().catch(() => {});
+  if (gated) {
+    await env.DB.prepare(
+      "UPDATE queue SET bubble_claim=NULL, bubble_claim_until=NULL "
+      + "WHERE update_id=? AND bubble_claim=?")
+      .bind(upd.update_id, token).run().catch(() => {});
+  }
+  const { raw, state } = await readSharedBubble(env, chatId);
+  if (state && state.claim === token) {
+    await casSharedBubble(env, chatId, raw, {
+      ...state, state: "idle", claim: null, claim_until: null,
+      active: [], updated_at: now }).catch(() => {});
+  }
   return { statusMessageId: null,
            receipt: await recordVisibleReceipt(env, {
              update_id: upd.update_id, chat_id: chatId, kind,
@@ -2284,9 +2441,11 @@ export async function handleWebhookUpdate(env, upd, opts = {}) {
     await releaseOwnerCodes(env,
       ((doomed && doomed.results) || []).map((r) => r.update_id),
       "cancel").catch(() => {});
-    for (const r of (bubbles && bubbles.results) || []) {
-      await deleteStatusBubble(env, chatId, r.status_message_id, now);
+    for (const mid of new Set(((bubbles && bubbles.results) || [])
+        .map((r) => r.status_message_id))) {
+      await deleteStatusBubble(env, chatId, mid, now);
     }
+    await closeSharedBubble(env, chatId, now).catch(() => {});
     await deleteStatusBubble(env, chatId, before, now);
     let cancelReceiptId = null, cancelAcked = false;
     if (!opts.suppressVisible) {
@@ -3682,6 +3841,27 @@ export default {
         if (lu.ts > prevTs) {
           await setMeta(env, "last_usage_text", lu.text.slice(0, 1000));
           await setMeta(env, "last_usage_ts", lu.ts);
+        }
+      }
+      if (Array.isArray(body.shared_bubbles)) {
+        const bubbles = body.shared_bubbles.slice(0, 20)
+          .filter((b) => b && Number.isInteger(b.chat_id)
+            && Number.isInteger(b.message_id))
+          .map((b) => ({ chat_id: b.chat_id,
+            message_id: b.message_id,
+            generation: Number(b.generation) || 1,
+            seq: Number(b.seq) || 0,
+            active: Array.isArray(b.active) ? b.active.length : 0 }));
+        await setMeta(env, "daemon_shared_bubbles",
+          JSON.stringify({ ts: now, bubbles })).catch(() => {});
+        for (const b of bubbles) {
+          const { raw, state } = await readSharedBubble(env, b.chat_id);
+          if (state && state.state === "active"
+              && state.message_id === b.message_id) {
+            await casSharedBubble(env, b.chat_id, raw, {
+              ...state, lease_until: now + 180, updated_at: now })
+              .catch(() => {});
+          }
         }
       }
       // Write-on-change only: heartbeat is every ~10s and D1 free

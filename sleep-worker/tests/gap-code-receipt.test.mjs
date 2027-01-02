@@ -60,6 +60,12 @@ class FakeDB {
       this.meta.set("gap_state", String(a[0])); return done(1); }
     if (sql === "SELECT v FROM meta WHERE k=?")
       return done(0, this.meta.has(a[0]) ? [{ v: this.meta.get(a[0]) }] : []);
+    if (sql.startsWith("INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)")) {
+      if (this.meta.has(a[0])) return done(0);
+      this.meta.set(a[0], String(a[1])); return done(1); }
+    if (sql.startsWith("UPDATE meta SET v=? WHERE k=? AND v=?")) {
+      if (this.meta.get(a[1]) !== String(a[2])) return done(0);
+      this.meta.set(a[1], String(a[0])); return done(1); }
     if (sql.startsWith("INSERT INTO meta")) { this.meta.set(a[0], String(a[1])); return done(1); }
     if (sql === "DELETE FROM meta WHERE k=?") return done(this.meta.delete(a[0]) ? 1 : 0);
     if (sql.startsWith("SELECT MAX(u) AS m FROM")) {
@@ -117,6 +123,11 @@ class FakeDB {
         && (x.status_message_id ?? null) === null);
       if (!r) return done(0);
       r.status_message_id = a[0]; return done(1); }
+    if (sql.includes("update_id<>?")) {
+      const r = this.queue.filter((x) => !x.done && x.chat_id === a[0]
+        && x.update_id !== a[1] && (x.status_message_id ?? null) !== null)
+        .sort((x,y)=>x.update_id-y.update_id)[0];
+      return done(0, r ? [{ status_message_id: r.status_message_id }] : []); }
     if (sql.startsWith("SELECT status_message_id FROM queue"))
       return done(0, this.queue.filter((r) => !r.done && r.chat_id === a[0]
         && r.message_id < a[1] && r.status_message_id !== null)
@@ -355,7 +366,9 @@ test("owner-code/receipt gates off (live default): no suppression/rows x30", asy
     eq(env.DB.codes.size, 0);
     eq(env.DB.receipts.size, 0); // no receipt rows while gated off
     eq(a.receipt.recorded, false); eq(a.receipt.gated, true);
-    ok(sends().length >= 2); // legacy bubbles still sent
+    eq(sends().length, 1); // shared bubble even with gates off
+    eq(env.DB.queue[0].status_message_id,
+       env.DB.queue[1].status_message_id);
     eq(env.DB.queue.length, 2);
   }
 });
@@ -432,7 +445,8 @@ test("recovered duplicates dedupe, no second bubble x30", async () => {
     const r = await durableWebhook(env, upd(103, "تازه"), { smtp: noSmtp });
     eq(r.gap_recovery, "complete"); eq(r.gap_recovered, 0);
     eq(env.DB.queue.length, 3);
-    eq(sends().length - before, 1); // only current message bubble
+    eq(sends().length - before, 0); // current joins shared bubble 555
+    eq(env.DB.queue[2].status_message_id, 555);
     const c = await readCounters(env);
     eq(c.gap_recovery_complete, 1);
   }
@@ -1236,6 +1250,42 @@ test("implausible last_seen/seed self-heals, gap detection lives x30", async () 
                                     { smtp: noSmtp });
     eq(r3.queued, true); eq(r3.gap, undefined);
     eq(gapState(env2).last_seen, 160);
+  }
+});
+
+
+test("shared bubble concurrent 2/5/20 x30: one create, zero dup", async () => {
+  for (const n of [2, 5, 20]) {
+    for (let i = 0; i < N; i++) {
+      const env = makeEnv(); seedLastSeen(env, 599);
+      let release;
+      sendDelay = new Promise((res) => { release = res; });
+      const ps = Array.from({ length: n }, (_, k) =>
+        durableWebhook(env, upd(600 + k, "همزمان" + k), { smtp: noSmtp }));
+      await new Promise((res) => setTimeout(res, 20));
+      release();
+      await Promise.all(ps);
+      eq(sends().length, 1);
+      eq(new Set(env.DB.queue.map((x) => x.status_message_id)).size, 1);
+      ok(env.DB.queue.every((x) => x.status_message_id > 0));
+      const shared = JSON.parse(
+        env.DB.meta.get("shared_bubble:" + OWNER));
+      eq(shared.state, "active");
+      eq(new Set(shared.active).size, n);
+    }
+  }
+});
+
+test("shared bubble duplicate receipt no refcount x30", async () => {
+  for (let i = 0; i < N; i++) {
+    const env = makeEnv(); seedLastSeen(env, 699);
+    await durableWebhook(env, upd(700, "الف"), { smtp: noSmtp });
+    await durableWebhook(env, upd(701, "ب"), { smtp: noSmtp });
+    await durableWebhook(env, upd(701, "ب"), { smtp: noSmtp });
+    eq(sends().length, 1);
+    const shared = JSON.parse(env.DB.meta.get("shared_bubble:" + OWNER));
+    eq(shared.active.length, 2);
+    eq(new Set(shared.active).size, 2);
   }
 });
 

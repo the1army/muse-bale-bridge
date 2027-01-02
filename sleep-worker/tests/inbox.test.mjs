@@ -29,6 +29,8 @@ class FakeDB {
     if(sql.startsWith("INSERT OR IGNORE INTO watchdog_state"))return done(1);
     if(sql==="SELECT v FROM meta WHERE k=?"){if(this.failMeta)throw new Error("meta-down");
       return done(0,this.meta.has(a[0])?[{v:this.meta.get(a[0])}]:[]);}
+    if(sql.startsWith("INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)")){if(this.meta.has(a[0]))return done(0);this.meta.set(a[0],String(a[1]));return done(1);}
+    if(sql.startsWith("UPDATE meta SET v=? WHERE k=? AND v=?")){if(this.meta.get(a[1])!==String(a[2]))return done(0);this.meta.set(a[1],String(a[0]));return done(1);}
     if(sql.startsWith("INSERT INTO meta")){this.meta.set(a[0],String(a[1]));return done(1);}
     if(sql==="DELETE FROM meta WHERE k=?")return done(this.meta.delete(a[0])?1:0);
     if(sql.startsWith("INSERT OR IGNORE INTO queue")){
@@ -38,7 +40,7 @@ class FakeDB {
       if(this.ambiguous)throw new Error("timeout-ambiguous");
       return done(1);}
     if(sql.startsWith("SELECT payload FROM queue")){const r=this.queue.find(x=>x.update_id===a[0]);return done(0,r?[{payload:r.payload}]:[]);}
-    if(sql.startsWith("SELECT done,status_message_id FROM queue")){const r=this.queue.find(x=>x.update_id===a[0]);return done(0,r?[{done:r.done,status_message_id:r.status_message_id}]:[]);}
+    if(sql.startsWith("SELECT done,status_message_id")){const r=this.queue.find(x=>x.update_id===a[0]);return done(0,r?[{done:r.done,status_message_id:r.status_message_id}]:[]);}
     if(sql.startsWith("UPDATE queue SET status_message_id")){const r=this.queue.find(x=>x.update_id===a[1]);if(r)r.status_message_id=a[0];return done(r?1:0);}
     if(sql.startsWith("SELECT COUNT(*) AS c FROM queue WHERE done=0 AND held=1"))return done(0,[{c:0}]);
     if(sql==="SELECT COUNT(*) AS c FROM queue WHERE done=0")return done(0,[{c:this.queue.filter(r=>!r.done).length}]);

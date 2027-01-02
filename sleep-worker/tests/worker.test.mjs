@@ -47,7 +47,7 @@ class FakeDB {
     if (sql.startsWith("UPDATE watchdog_state SET lease_until=?, lease_owner=?")) { if(this.wd.lease_until>a[2]) return done(0); this.wd.lease_until=a[0]; this.wd.lease_owner=a[1]; this.wd.generation++; return done(1); }
     if (sql.startsWith("UPDATE watchdog_state SET lease_until=0")) { if(this.wd.lease_owner!==a[6]) return done(0); Object.assign(this.wd,{lease_until:0,lease_owner:null,attempts:a[0],cooldown_until:a[1],last_trigger:a[2],last_result:a[3],pending_before:a[4],pending_after:a[5]}); return done(1); }
     if (sql.startsWith("ALTER TABLE")) return done();
-    if (sql.startsWith("SELECT done,status_message_id FROM queue")) {
+    if (sql.startsWith("SELECT done,status_message_id")) {
       const r = this.queue.find((x) => x.update_id === a[0]);
       return done(0, r ? [{ done: r.done,
         status_message_id: r.status_message_id ?? null }] : []);
@@ -57,6 +57,12 @@ class FakeDB {
         && (x.status_message_id ?? null) === null);
       if (!r) return done(0);
       r.status_message_id = a[0]; return done(1);
+    }
+    if (sql.includes("update_id<>?")) {
+      const r = this.queue.filter((x) => !x.done && x.chat_id === a[0]
+        && x.update_id !== a[1] && (x.status_message_id ?? null) !== null)
+        .sort((x,y)=>x.update_id-y.update_id)[0];
+      return done(0, r ? [{ status_message_id: r.status_message_id }] : []);
     }
     if (sql.startsWith("SELECT status_message_id FROM queue")) {
       return done(0, this.queue.filter((r) => !r.done
@@ -77,8 +83,14 @@ class FakeDB {
       return done(0);
     }
     if (sql.startsWith("INSERT OR IGNORE INTO meta")) {
-      if (this.meta.has("last_wake")) return done(0);
-      this.meta.set("last_wake", String(a[0])); return done(1);
+      const k = sql.includes("VALUES('") ? "last_wake" : a[0];
+      const v = sql.includes("VALUES('") ? a[0] : a[1];
+      if (this.meta.has(k)) return done(0);
+      this.meta.set(k, String(v)); return done(1);
+    }
+    if (sql.startsWith("UPDATE meta SET v=? WHERE k=? AND v=?")) {
+      if (this.meta.get(a[1]) !== String(a[2])) return done(0);
+      this.meta.set(a[1], String(a[0])); return done(1);
     }
     if (sql.startsWith("INSERT OR IGNORE INTO queue")) {
       if (this.queue.some((r) => r.update_id === a[0])) return done(0);
